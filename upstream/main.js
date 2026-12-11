@@ -10,7 +10,6 @@ const {
 	session,
 	globalShortcut,
 } = require("electron");
-const { autoUpdater } = require("electron-updater");
 const fs = require("fs").promises;
 const { existsSync, readFileSync, writeFileSync } = require("fs");
 const path = require("path");
@@ -25,9 +24,7 @@ if (process.platform === "darwin") {
 	const current = (process.env.PATH || "").split(":");
 	process.env.PATH = [...new Set([...macPaths, ...current])].filter(Boolean).join(":");
 }
-autoUpdater.autoDownload = false;
-autoUpdater.allowDowngrade = true;
-autoUpdater.autoInstallOnAppQuit = true;
+let autoUpdater;
 
 const isTestEnv = process.env.NODE_ENV === "test" || process.argv.includes("--is-test") || process.env.YTDOWNLOADER_TEST === "true";
 
@@ -40,6 +37,7 @@ if (isTestEnv) {
 
 const USER_DATA_PATH = app.getPath("userData");
 const CONFIG_FILE_PATH = path.join(USER_DATA_PATH, "ytdownloader.json");
+const BACKGROUND_COLOR = /^#[\da-f]{6}$/i;
 
 const mainLogs = [];
 const origMainConsole = { log: console.log, warn: console.warn, error: console.error };
@@ -148,7 +146,6 @@ async function initialize() {
 	await Promise.all([loadConfiguration(), loadTranslations()]);
 
 	registerIpcHandlers();
-	registerAutoUpdaterEvents();
 
 	createWindow();
 
@@ -159,6 +156,9 @@ async function initialize() {
 
 function createWindow() {
 	const bounds = appState.config.bounds || {};
+	const backgroundColor = appState.config.backgroundColor;
+	const restoreMaximized = !isTestEnv && appState.config.isMaximized;
+	const maximizeBeforeLoad = restoreMaximized && process.platform === "win32";
 
 	appState.mainWindow = new BrowserWindow({
 		...bounds,
@@ -167,9 +167,12 @@ function createWindow() {
 		minWidth: 680,
 		minHeight: 500,
 		autoHideMenuBar: true,
+		backgroundColor: typeof backgroundColor === "string" && BACKGROUND_COLOR.test(backgroundColor)
+			? backgroundColor
+			: "#232634",
 		show: isTestEnv ? true : false,
 		skipTaskbar: isTestEnv ? true : false,
-		opacity: isTestEnv ? 0 : 1,
+		opacity: isTestEnv || maximizeBeforeLoad ? 0 : 1,
 		icon: path.join(__dirname, process.platform === "win32" ? "resources/icon.ico" : "assets/images/icon.png"),
 		webPreferences: {
 			nodeIntegration: false,
@@ -181,16 +184,20 @@ function createWindow() {
 		},
 	});
 
-	appState.mainWindow.loadFile("html/index.html");
-
 	appState.mainWindow.once("ready-to-show", () => {
-		if (!isTestEnv) {
-			appState.mainWindow.show();
-			if (appState.config.isMaximized) {
-				appState.mainWindow.maximize();
-			}
+		if (isTestEnv) return;
+		if (maximizeBeforeLoad) {
+			appState.mainWindow.setOpacity(1);
+			appState.mainWindow.focus();
+			return;
 		}
+		if (restoreMaximized) appState.mainWindow.maximize();
+		appState.mainWindow.show();
 	});
+
+	// On Windows, maximize() shows the window. Keep it transparent while the page lays out at full size.
+	if (maximizeBeforeLoad) appState.mainWindow.maximize();
+	appState.mainWindow.loadFile("html/index.html");
 
 	const saveBounds = () => {
 		if (!isTestEnv && appState.mainWindow && !appState.mainWindow.isMaximized()) {
@@ -341,8 +348,22 @@ function createTray() {
 	});
 }
 
+function getAutoUpdater() {
+	if (!autoUpdater) {
+		autoUpdater = require("electron-updater").autoUpdater;
+		autoUpdater.autoDownload = false;
+		autoUpdater.allowDowngrade = true;
+		autoUpdater.autoInstallOnAppQuit = true;
+		configureAutoUpdaterChannel(appState.updateChannel);
+		registerAutoUpdaterEvents();
+	}
+	return autoUpdater;
+}
+
 function configureAutoUpdaterChannel(channel = "stable") {
 	appState.updateChannel = channel;
+	if (!autoUpdater) return;
+
 	if (channel === "beta") {
 		autoUpdater.allowPrerelease = true;
 		autoUpdater.channel = "beta";
@@ -353,12 +374,24 @@ function configureAutoUpdaterChannel(channel = "stable") {
 }
 
 function registerIpcHandlers() {
+	let automaticUpdateTimer;
+
+	ipcMain.on("set-window-background", (event, color) => {
+		const win = appState.mainWindow;
+		if (!win || win.isDestroyed() || event.sender !== win.webContents) return;
+		if (typeof color !== "string" || !BACKGROUND_COLOR.test(color)) return;
+		appState.config.backgroundColor = color;
+		win.setBackgroundColor(color);
+	});
+
 	ipcMain.handle("get-main-logs", () => mainLogs);
 	ipcMain.on("autoUpdate", (_event, status) => {
 		appState.autoUpdateEnabled = status;
+		clearTimeout(automaticUpdateTimer);
 
-		if (status) {
-			triggerUpdateCheck(false);
+		if (status && hasAppUpdateConfig()) {
+			// Loading the updater takes enough time to delay the startup window.
+			automaticUpdateTimer = setTimeout(() => triggerUpdateCheck(), 1000);
 		}
 	});
 
@@ -367,6 +400,7 @@ function registerIpcHandlers() {
 	});
 
 	ipcMain.on("check-for-updates", async (_event, opts = {}) => {
+		clearTimeout(automaticUpdateTimer);
 		if (opts.channel) {
 			configureAutoUpdaterChannel(opts.channel);
 		}
@@ -385,7 +419,7 @@ function registerIpcHandlers() {
 		}
 
 		try {
-			await autoUpdater.downloadUpdate();
+			await getAutoUpdater().downloadUpdate();
 		} catch (err) {
 			console.error("Download update failed:", err);
 			if (appState.mainWindow && !appState.mainWindow.isDestroyed()) {
@@ -400,7 +434,7 @@ function registerIpcHandlers() {
 	ipcMain.on("install-update", (_event, opts = {}) => {
 		const isSilent = opts.isSilent !== undefined ? opts.isSilent : true;
 		const isForceRunAfter = opts.isForceRunAfter !== undefined ? opts.isForceRunAfter : true;
-		autoUpdater.quitAndInstall(isSilent, isForceRunAfter);
+		getAutoUpdater().quitAndInstall(isSilent, isForceRunAfter);
 	});
 
 	ipcMain.on("reload", () => {
@@ -778,7 +812,7 @@ function hasAppUpdateConfig() {
 function triggerUpdateCheck(isManual = false) {
 	appState.isManualUpdateCheck = isManual;
 	if (hasAppUpdateConfig()) {
-		autoUpdater.checkForUpdates().catch((err) => {
+		getAutoUpdater().checkForUpdates().catch((err) => {
 			console.error("Auto-updater check failed:", err);
 			if (isManual && appState.mainWindow && !appState.mainWindow.isDestroyed()) {
 				appState.mainWindow.webContents.send("update-error", {
