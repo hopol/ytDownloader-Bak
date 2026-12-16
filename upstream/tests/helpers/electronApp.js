@@ -168,6 +168,11 @@ async function launchApp(customLocalStorage = {}, customMetadata = DEFAULT_MOCK_
 				if (isClosed) return;
 				if (args.includes("-j") || args.includes("-J")) {
 					if (args.includes("--flat-playlist")) {
+						if (window.__mockPlaylistError) {
+							stderrCbs.forEach((cb) => cb(window.__mockPlaylistError));
+							(callbacks["close"] || []).forEach((cb) => cb(1));
+							return;
+						}
 						const playlistData = {
 							title: "Test Mock Playlist",
 							channel: "Test Playlist Channel",
@@ -294,6 +299,9 @@ async function launchApp(customLocalStorage = {}, customMetadata = DEFAULT_MOCK_
 
 	// Apply localStorage preferences if provided
 	if (Object.keys(customLocalStorage).length > 0) {
+		// The first document may still be saving the system locale after its IPC lookup.
+		await page.waitForLoadState("domcontentloaded");
+		await page.evaluate(() => window.i18nReady);
 		await page.evaluate((storage) => {
 			for (const [key, val] of Object.entries(storage)) {
 				localStorage.setItem(key, String(val));

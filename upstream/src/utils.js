@@ -11,6 +11,60 @@ export function getId(id) {
 	return document.getElementById(id);
 }
 
+export async function getYtDlpVersion(executablePath) {
+	try {
+		const child = window.electronAPI.spawn(executablePath, ["--version"], {
+			timeout: 3500,
+			killSignal: "SIGKILL",
+			stdio: ["ignore", "pipe", "ignore"],
+			windowsHide: true,
+		});
+		const version = await new Promise((resolve, reject) => {
+			let output = "";
+			child.stdout.on("data", (chunk) => {
+				if (output.length <= 1024 * 1024) output += chunk;
+			});
+			child.once("error", reject);
+			child.once("close", (code) => {
+				resolve(code === 0 && output.length <= 1024 * 1024 ? output.trim() : "");
+			});
+		});
+		return /^\d{4}\.\d{2}\.\d{2}/.test(version) ? version : "";
+	} catch (error) {
+		console.warn("Could not read the yt-dlp version:", error);
+		return "";
+	}
+}
+
+export function canAccessPath(path, mode) {
+	return window.electronAPI.ipcRenderer.invoke("access-path", path, mode);
+}
+
+export function firstOutputLine(command) {
+	return new Promise((resolve) => {
+		window.electronAPI.exec(command, { timeout: 3500, windowsHide: true }, (error, stdout) => {
+			resolve(error ? "" : stdout.split(/\r?\n/)[0].trim());
+		});
+	});
+}
+
+export function findSystemYtDlp() {
+	return firstOutputLine(window.electronAPI.platform() === "win32" ? "where yt-dlp" : "command -v yt-dlp");
+}
+
+export async function selectCustomYtDlp(showInvalidSelection) {
+	const executablePath = await window.electronAPI.ipcRenderer.invoke("select-ytdlp-file");
+	if (!executablePath) return null;
+	if (!(await getYtDlpVersion(executablePath))) {
+		showInvalidSelection();
+		return null;
+	}
+
+	localStorage.setItem("ytdlpCustomPath", executablePath);
+	localStorage.setItem("ytdlpSource", "custom");
+	return executablePath;
+}
+
 /**
  * Escapes unsafe HTML characters in a string
  * @param {string} str
@@ -101,13 +155,11 @@ export function formatTime(duration) {
  * @returns {Promise<string>}
  */
 export async function findFfmpeg() {
-	const { env, platform, execSync, __dirname, windowsStore, homedir, fs, join, dirname } = window.electronAPI;
-	const existsSync = fs.existsSync;
-	const cpSync = fs.cpSync;
+	const { env, platform, __dirname, windowsStore, homedir, promises, join, dirname } = window.electronAPI;
 
 	// Priority 1: Environment Variable
 	if (env && env.YTDOWNLOADER_FFMPEG_PATH) {
-		if (existsSync(env.YTDOWNLOADER_FFMPEG_PATH)) {
+		if (await canAccessPath(env.YTDOWNLOADER_FFMPEG_PATH)) {
 			return env.YTDOWNLOADER_FFMPEG_PATH;
 		}
 		throw new Error(
@@ -119,19 +171,10 @@ export async function findFfmpeg() {
 	const ffmpegSource = localStorage.getItem("ffmpegSource") || "bundled";
 	if (ffmpegSource === "system") {
 		try {
-			let sysPath;
-			if (platform() === "win32") {
-				sysPath = execSync("where ffmpeg")
-					.toString()
-					.split(/\r?\n/)[0]
-					.trim();
-			} else {
-				sysPath = execSync("command -v ffmpeg || which ffmpeg")
-					.toString()
-					.split(/\r?\n/)[0]
-					.trim();
-			}
-			if (sysPath && existsSync(sysPath)) {
+			const sysPath = await firstOutputLine(platform() === "win32"
+				? "where ffmpeg"
+				: "command -v ffmpeg || which ffmpeg");
+			if (sysPath && await canAccessPath(sysPath)) {
 				return dirname(sysPath);
 			}
 		} catch {
@@ -152,10 +195,10 @@ export async function findFfmpeg() {
 		const targetDir = join(homedir(), ".ytDownloader", "ffmpeg");
 		const targetFfmpegFile = join(targetDir, "bin", ffmpegName);
 
-		if (!existsSync(targetFfmpegFile)) {
-			if (existsSync(bundledDir)) {
+		if (!await canAccessPath(targetFfmpegFile)) {
+			if (await canAccessPath(bundledDir)) {
 				try {
-					cpSync(bundledDir, targetDir, {
+					await promises.cp(bundledDir, targetDir, {
 						recursive: true,
 						dereference: true,
 					});
@@ -171,13 +214,13 @@ export async function findFfmpeg() {
 		return join(targetDir, "bin");
 	}
 
-	if (existsSync(bundledFfmpegFile)) {
+	if (await canAccessPath(bundledFfmpegFile)) {
 		return join(bundledDir, "bin");
 	}
 
 	// Fallback if existing copy is present in ~/.ytDownloader
 	const fallbackDir = join(homedir(), ".ytDownloader", "ffmpeg", "bin");
-	if (existsSync(join(fallbackDir, ffmpegName))) {
+	if (await canAccessPath(join(fallbackDir, ffmpegName))) {
 		return fallbackDir;
 	}
 
@@ -188,14 +231,14 @@ export async function findFfmpeg() {
  * Ensures shared libraries are loadable on Linux by setting LD_LIBRARY_PATH
  * @param {string} ffmpegPath
  */
-export function ensureFfmpegLibsLoadable(ffmpegPath) {
-	const { env, platform, join, fs, setEnv } = window.electronAPI;
+export async function ensureFfmpegLibsLoadable(ffmpegPath) {
+	const { env, platform, join, setEnv } = window.electronAPI;
 	if (platform() !== "linux" || !ffmpegPath) {
 		return;
 	}
 
 	const libDir = join(ffmpegPath, "..", "lib");
-	if (!fs.existsSync(libDir)) {
+	if (!await canAccessPath(libDir)) {
 		return;
 	}
 
@@ -262,15 +305,12 @@ export function getFfprobePath() {
  * @returns {Promise<string>}
  */
 export async function getJsRuntimePath() {
-	const { env, platform, __dirname, windowsStore, homedir, fs, join, execSync, execPath } = window.electronAPI;
-	const existsSync = fs.existsSync;
-	const copyFileSync = fs.copyFileSync;
-	const mkdirSync = fs.mkdirSync;
+	const { env, platform, __dirname, windowsStore, homedir, promises, join, execPath } = window.electronAPI;
 	const exeName = "node";
 
 	// Priority 1: Environment Variable (Node)
 	if (env && env.YTDOWNLOADER_NODE_PATH) {
-		if (existsSync(env.YTDOWNLOADER_NODE_PATH)) {
+		if (await canAccessPath(env.YTDOWNLOADER_NODE_PATH)) {
 			return `node:${env.YTDOWNLOADER_NODE_PATH}`;
 		}
 
@@ -279,7 +319,7 @@ export async function getJsRuntimePath() {
 
 	// Priority 2: Environment Variable (Deno)
 	if (env && env.YTDOWNLOADER_DENO_PATH) {
-		if (existsSync(env.YTDOWNLOADER_DENO_PATH)) {
+		if (await canAccessPath(env.YTDOWNLOADER_DENO_PATH)) {
 			return `deno:${env.YTDOWNLOADER_DENO_PATH}`;
 		}
 
@@ -300,38 +340,21 @@ export async function getJsRuntimePath() {
 		];
 
 		for (const [runtime, p] of possiblePaths) {
-			if (p && existsSync(p)) {
+			if (p && await canAccessPath(p)) {
 				return `${runtime}:${p}`;
 			}
 		}
 
-		if (execSync) {
-			try {
-				const sysDeno = execSync("command -v deno || which deno")
-					.toString()
-					.split(/\r?\n/)[0]
-					.trim();
-				if (sysDeno && existsSync(sysDeno)) {
-					return `deno:${sysDeno}`;
-				}
-			} catch (_) {}
-
-			try {
-				const sysNode = execSync("command -v node || which node")
-					.toString()
-					.split(/\r?\n/)[0]
-					.trim();
-				if (sysNode && existsSync(sysNode)) {
-					return `node:${sysNode}`;
-				}
-			} catch (_) {}
+		for (const runtime of ["deno", "node"]) {
+			const path = await firstOutputLine("command -v " + runtime + " || which " + runtime);
+			if (path && await canAccessPath(path)) return runtime + ":" + path;
 		}
 
 		console.log("No system JS runtime found on macOS; checking Electron runtime.");
 	}
 
 	// Priority 4: Reuse Electron's own Node.js runtime (invoked with ELECTRON_RUN_AS_NODE=1)
-	if (execPath && existsSync(execPath)) {
+	if (execPath && await canAccessPath(execPath)) {
 		return `${exeName}:${execPath}`;
 	}
 
@@ -346,17 +369,17 @@ export async function getJsRuntimePath() {
 		const targetDir = join(homedir(), ".ytDownloader");
 		const targetNodeFile = join(targetDir, nodeName);
 
-		if (existsSync(targetNodeFile)) {
+		if (await canAccessPath(targetNodeFile)) {
 			return `${exeName}:${targetNodeFile}`;
 		}
 
-		if (existsSync(bundledNodePath)) {
-			if (!existsSync(targetDir)) {
-				mkdirSync(targetDir, {recursive: true});
+		if (await canAccessPath(bundledNodePath)) {
+			if (!await canAccessPath(targetDir)) {
+				await promises.mkdir(targetDir, {recursive: true});
 			}
 
 			try {
-				copyFileSync(bundledNodePath, targetNodeFile);
+				await promises.copyFile(bundledNodePath, targetNodeFile);
 			} catch {
 				console.error("Failed to copy bundled Node runtime.");
 				return "";
@@ -368,12 +391,12 @@ export async function getJsRuntimePath() {
 		return "";
 	}
 
-	if (existsSync(bundledNodePath)) {
+	if (await canAccessPath(bundledNodePath)) {
 		return `${exeName}:${bundledNodePath}`;
 	}
 
 	const fallbackNodePath = join(homedir(), ".ytDownloader", nodeName);
-	if (existsSync(fallbackNodePath)) {
+	if (await canAccessPath(fallbackNodePath)) {
 		return `${exeName}:${fallbackNodePath}`;
 	}
 

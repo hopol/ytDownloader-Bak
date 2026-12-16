@@ -26,9 +26,6 @@
     <script type="module" src="../src/renderer.js"></script>
     <script type="module" src="../src/index.js"></script>
     <script type="module" src="../src/playlist.js"></script>
-    <script type="module" src="../src/compressor.js"></script>
-    <script type="module" src="../src/preferences.js"></script>
-    <script type="module" src="../src/history_ui.js"></script>
     <script type="module" src="../src/common.js"></script>
 
 </head>
@@ -193,6 +190,7 @@
                 <div id="multipleModeSection" class="mode-panel mode-panel-vertical" hidden>
                     <div class="batch-input-card">
                         <textarea id="batchUrlsInput" class="batch-textarea" placeholder="Paste video URLs (one per line)..." data-translate-placeholder="addUrlsPlaceholder"></textarea>
+                        <span id="batchUpdateWait" role="status"></span>
                         <div class="batch-input-actions">
                             <button id="pasteBatchClipboardBtn" class="batch-action-btn secondary-btn" type="button">
                                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1" ry="1"/></svg>
@@ -619,6 +617,7 @@
 
             <!-- View 3: Download Playlist -->
             <section id="view-playlist" class="page-view hidden">
+                <template>
                 <div class="home-top-bar playlist-top-bar">
                     <div class="mode-toggle-group">
                         <button id="playlistModeBatchBtn" class="mode-btn active" type="button" data-translate="batchPlaylist">Batch (All)</button>
@@ -1088,10 +1087,12 @@
                     </div>
                 </div>
                 </div>
+                </template>
             </section>
 
             <!-- View 4: Video Compressor -->
             <section id="view-compressor" class="page-view hidden">
+                <template>
                 <div class="container">
                     <div class="drop-zone">
                         <p data-translate="dragAndDropFiles">Drag and drop file(s)</p>
@@ -1234,10 +1235,12 @@
                     </div>
                 </div>
                 <div id="compression-status"></div>
+                </template>
             </section>
 
             <!-- View 5: Download History -->
             <section id="view-history" class="page-view hidden">
+                <template>
                 <div class="history-container">
                     <div class="history-controls">
                         <input type="text" id="searchBox" data-translate-placeholder="searchByTitleOrUrl" placeholder="Search by title or URL...">
@@ -1252,10 +1255,12 @@
                     </div>
                     <div id="historyListContainer" class="history-list"></div>
                 </div>
+                </template>
             </section>
 
             <!-- View 6: Preferences -->
             <section id="view-preferences" class="page-view hidden">
+                <template>
                 <header class="main-header">
                     <div class="header-core">
                         <div class="search-wrapper">
@@ -1702,10 +1707,12 @@
                                 <div class="dep-segmented-control" id="depYtdlpSegmented">
                                     <button class="dep-segment-btn active" data-value="bundled" data-translate="appBundled">App bundled</button>
                                     <button class="dep-segment-btn" data-value="system" data-translate="systemPath">System (PATH)</button>
+                                    <button class="dep-segment-btn" id="depYtdlpBrowse" data-value="custom" data-translate="proxyCustom">Custom</button>
                                 </div>
                                 <select id="depYtdlpSource" class="dep-hidden-select">
                                     <option value="bundled" data-translate="appBundled">App bundled</option>
                                     <option value="system" data-translate="systemPath">System (PATH)</option>
+                                    <option value="custom" data-translate="proxyCustom">Custom</option>
                                 </select>
                             </div>
 
@@ -1847,10 +1854,12 @@
                         </div>
                     </div>
                 </main>
+                </template>
             </section>
 
             <!-- View 7: Logs -->
             <section id="view-logs" class="page-view hidden">
+                <template>
                 <div class="logs-container">
                     <div class="logs-header">
                         <div class="logs-title-wrap">
@@ -1882,6 +1891,7 @@
                     </div>
                     <div id="logsToast" class="logs-toast" style="display: none;"></div>
                 </div>
+                </template>
             </section>
 
             <!-- View 8: About -->
@@ -1949,7 +1959,15 @@
         </main>
     </div>
 
-    <div id="popupContainer" class="popup-container"></div>
+    <div id="popupContainer" class="popup-container">
+        <div id="ytDlpUpdateNotice" class="popup-item" role="status" hidden>
+            <div class="update-notice-heading">
+                <span id="ytDlpUpdateLabel" data-translate="updatingYtdlp"></span>
+                <span id="ytDlpUpdatePercent"></span>
+            </div>
+            <progress id="ytDlpUpdateProgress" max="100" aria-labelledby="ytDlpUpdateLabel"></progress>
+        </div>
+    </div>
     <div id="updatePopup">
         <span class="update-label" data-translate="downloadingUpdate">Downloading update</span>
         <div class="progress-track">
@@ -2019,12 +2037,12 @@
     <script>
         // Populate about section info
         document.addEventListener("DOMContentLoaded", () => {
-            try {
-                const pkgPath = window.electronAPI.path.join(window.electronAPI.__dirname, "../package.json");
-                const pkg = JSON.parse(window.electronAPI.readFileSync(pkgPath, "utf8"));
+            const { ipcRenderer } = window.electronAPI;
+            ipcRenderer.once("version", (_, version) => {
                 const verEl = document.getElementById("version");
-                if (verEl && pkg.version) verEl.textContent = "v" + pkg.version;
-            } catch (_) {}
+                if (verEl && version) verEl.textContent = "v" + version;
+            });
+            ipcRenderer.send("get-version");
 
             const platEl = document.getElementById("about-platform");
             if (platEl && window.electronAPI.os) {

@@ -4410,6 +4410,27 @@ button.danger-btn:active {
 	filter: none;
 }
 
+.history-pages {
+	display: flex;
+	flex-wrap: wrap;
+	justify-content: center;
+	gap: 6px;
+}
+
+.history-pages button {
+	padding: 6px 10px;
+	cursor: pointer;
+	background: var(--box-main);
+	color: var(--text);
+	border: 1px solid var(--box-separation);
+	border-radius: 6px;
+}
+
+.history-pages [aria-current] {
+	border-color: var(--blueBtn);
+	font-weight: bold;
+}
+
 .history-list {
 	display: flex;
 	flex-direction: column;
@@ -5239,6 +5260,7 @@ input:checked+.slider:before {
 
 /* Global Popups Animation Elements */
 .popup-container {
+	pointer-events: none;
 	position: fixed;
 	bottom: 30px;
 	left: 30px;
@@ -5246,6 +5268,29 @@ input:checked+.slider:before {
 	display: flex;
 	flex-direction: column;
 	gap: 12px;
+}
+
+#ytDlpUpdateNotice {
+	width: min(320px, calc(100vw - 60px));
+	padding: 15px 18px;
+	background: var(--box-main);
+	color: var(--text);
+	border: 1px solid var(--box-separation);
+	box-shadow: 0 5px 22px rgba(0, 0, 0, 0.22);
+}
+
+.update-notice-heading {
+	display: flex;
+	justify-content: space-between;
+	gap: 12px;
+}
+
+#ytDlpUpdateProgress {
+	display: block;
+	width: 100%;
+	height: 8px;
+	margin-top: 10px;
+	accent-color: var(--blueBtn);
 }
 
 .popup-item {
@@ -6554,11 +6599,42 @@ body.rtl .header-core {
 }
 
 .selective-items-list {
+	position: relative;
+	overflow-anchor: none;
 	max-width: 850px;
 	margin: 0 auto 30px auto;
 	display: flex;
 	flex-direction: column;
 	gap: 12px;
+}
+
+.selective-items-list.virtual .selective-item-card {
+	position: absolute;
+	width: 100%;
+	height: var(--card-height);
+}
+
+/* Use the channel line for progress so a download never changes the scroll range. */
+.selective-items-list.virtual .has-progress .selective-item-meta {
+	display: none;
+}
+
+.selective-items-list.virtual .selective-item-status {
+	order: 1;
+	flex-direction: row;
+	align-items: center;
+	margin-top: 0;
+}
+
+.selective-items-list.virtual .selective-item-controls {
+	order: 2;
+}
+
+.selective-items-list.virtual .selective-prog-text {
+	max-width: 65%;
+	flex-shrink: 0;
+	margin: 0;
+	padding: 0;
 }
 
 .selective-item-card {
@@ -6696,6 +6772,9 @@ body.rtl .header-core {
 }
 
 .selective-prog-text {
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
 	font-size: 12px;
 	color: var(--text-secondary, #94a3b8);
 	margin-top: 6px;

@@ -1,4 +1,4 @@
-import { getId, showPopup, escapeHtml } from "./utils.js";
+import { getId, showPopup, escapeHtml, getYtDlpVersion, findSystemYtDlp, selectCustomYtDlp } from "./utils.js";
 
 const {
 	ipcRenderer,
@@ -27,6 +27,7 @@ function initPreferencesUI() {
 			button.classList.add("active");
 			const targetTab = getId(`${button.dataset.tab}Tab`);
 			if (targetTab) targetTab.classList.add("active");
+			if (button.dataset.tab === "dependencies") initDependenciesTab();
 		});
 	});
 
@@ -95,6 +96,7 @@ function initPreferencesUI() {
 					}
 
 					if (visibleChildrenCount > 0 || headerMatches) {
+						if (section.matches(".dep-card")) initDependenciesTab();
 						section.classList.remove("item-hidden");
 					} else {
 						section.classList.add("item-hidden");
@@ -116,52 +118,7 @@ function initPreferencesUI() {
 	}
 }
 
-// Handle Layout Direction
-function updateDirectionality() {
-	let isRtl = localStorage.getItem("rightToLeft");
-	const currentLocale = localStorage.getItem("locale") || "";
-	const rtlLocales = ["fa", "ar", "fa-IR", "ar-SA"];
-
-	if (isRtl === null && rtlLocales.includes(currentLocale)) {
-		isRtl = "true";
-		localStorage.setItem("rightToLeft", "true");
-	}
-
-	if (isRtl === "true") {
-		document.body.classList.add("rtl");
-	} else {
-		document.body.classList.remove("rtl");
-	}
-}
-
 function initPreferences() {
-	updateDirectionality();
-
-	// Check yt-dlp version
-	const ytdlpPath = localStorage.getItem("ytdlp");
-	if (ytdlpPath) {
-		exec(`"${ytdlpPath}" --version`, (error, stdout, _stderr) => {
-			if (!error) {
-				const version = stdout.trim();
-				if (getId("ytDlpVersion")) getId("ytDlpVersion").textContent = version;
-				if (getId("ytDlpPath")) getId("ytDlpPath").textContent = ytdlpPath;
-			}
-		});
-	} else if (platform) {
-		const cmd = platform() === "win32" ? "where yt-dlp" : "which yt-dlp";
-		exec(cmd, (err, stdout) => {
-			if (!err && stdout) {
-				const systemPath = stdout.trim().split("\n")[0];
-				exec(`"${systemPath}" --version`, (error, out) => {
-					if (!error) {
-						if (getId("ytDlpVersion")) getId("ytDlpVersion").textContent = out.trim();
-						if (getId("ytDlpPath")) getId("ytDlpPath").textContent = systemPath;
-					}
-				});
-			}
-		});
-	}
-
 	let downloadPath =
 		localStorage.getItem("downloadPath") || (homedir ? join(homedir(), "Downloads") : "");
 	const updateAllPathDisplays = (pathVal) => {
@@ -205,7 +162,6 @@ function initPreferences() {
 			if (window.i18n && typeof window.i18n.setLocale === "function") {
 				await window.i18n.setLocale(chosenLang);
 			}
-			updateDirectionality();
 		};
 		langSelectEl.addEventListener("change", updateLang);
 		langSelectEl.addEventListener("input", updateLang);
@@ -1222,8 +1178,6 @@ function initPreferences() {
 	}
 
 	window.__setUpdateStatus = setUpdateStatus;
-
-	initDependenciesTab();
 }
 
 let depsTabInitialized = false;
@@ -1231,13 +1185,15 @@ let refreshDependenciesLabels = () => {};
 let refreshSystemProxyDisplay = () => {};
 
 function initDependenciesTab() {
+	if (depsTabInitialized) return;
+	depsTabInitialized = true;
 	const depYtdlpSource = getId("depYtdlpSource");
 	const depYtdlpChannel = getId("depYtdlpChannel");
 	const depYtdlpChannelBox = getId("depYtdlpChannelBox");
 	const depFfmpegSource = getId("depFfmpegSource");
 
 	const rawYtdlpSource = localStorage.getItem("ytdlpSource") || "bundled";
-	const currentYtdlpSource = rawYtdlpSource === "system" ? "system" : "bundled";
+	const currentYtdlpSource = ["system", "custom"].includes(rawYtdlpSource) ? rawYtdlpSource : "bundled";
 	const currentYtdlpChannel = localStorage.getItem("ytdlpChannel") || (["nightly", "stable", "master"].includes(rawYtdlpSource) ? rawYtdlpSource : "nightly");
 	const currentFfmpegSource = localStorage.getItem("ffmpegSource") || "bundled";
 
@@ -1258,7 +1214,10 @@ function initDependenciesTab() {
 	const bundledText = () => (window.i18n ? window.i18n.__("bundled") : "Bundled");
 	const isTestMode = window.electronAPI && window.electronAPI.isTest;
 
-	function checkYtdlp() {
+	let ytdlpVersionRequest = 0;
+	let ffmpegVersionRequest = 0;
+	async function checkYtdlp() {
+		const request = ++ytdlpVersionRequest;
 		const source = depYtdlpSource ? depYtdlpSource.value : currentYtdlpSource;
 		const channel = depYtdlpChannel ? depYtdlpChannel.value : currentYtdlpChannel;
 
@@ -1268,6 +1227,7 @@ function initDependenciesTab() {
 		const legacyPathEl = getId("ytDlpPath");
 
 		const setUI = (versionText, pathText, isError = false) => {
+			if (request !== ytdlpVersionRequest) return;
 			if (versionEl) {
 				versionEl.textContent = versionText;
 				versionEl.style.color = isError ? "var(--red, #ff5555)" : "";
@@ -1282,48 +1242,34 @@ function initDependenciesTab() {
 			return;
 		}
 
+		if (source === "custom") {
+			const customPath = localStorage.getItem("ytdlpCustomPath");
+			setUI(window.i18n?.__("checking") ?? "", customPath || "");
+			const version = customPath && await getYtDlpVersion(customPath);
+			setUI(version || notFoundText(), customPath || "", !version);
+			return;
+		}
+
 		if (source === "system") {
-			if (!exec || !platform) {
-				setUI(notFoundText(), "", true);
-				return;
-			}
-			const cmd = platform() === "win32" ? "where yt-dlp" : "which yt-dlp";
-			exec(cmd, (err, stdout) => {
-				if (err || !stdout || !stdout.trim()) {
-					setUI(notFoundText(), notFoundText(), true);
-				} else {
-					const sysPath = stdout.trim().split(/\r?\n/)[0].trim();
-					exec(`"${sysPath}" --version`, (verErr, verOut) => {
-						if (verErr || !verOut) {
-							setUI(notFoundText(), sysPath, true);
-						} else {
-							setUI(verOut.trim(), sysPath, false);
-						}
-					});
-				}
-			});
+			const sysPath = await findSystemYtDlp();
+			const version = sysPath && await getYtDlpVersion(sysPath);
+			setUI(version || notFoundText(), sysPath || notFoundText(), !version);
 		} else {
-			const savedPath = localStorage.getItem("ytdlp");
+			const savedPath = localStorage.getItem("ytdlpSource") === "bundled"
+				? null
+				: localStorage.getItem("ytdlp");
 			let targetPath = savedPath;
 			if (!targetPath && homedir) {
 				const exeName = platform && platform() === "win32" ? "ytdlp.exe" : "ytdlp";
 				targetPath = join(homedir(), ".ytDownloader", exeName);
 			}
-			if (targetPath && fs && fs.existsSync && fs.existsSync(targetPath)) {
-				exec(`"${targetPath}" --version`, (err, stdout) => {
-					if (!err && stdout) {
-						setUI(`${stdout.trim()} (${channel})`, targetPath, false);
-					} else {
-						setUI(`${bundledText()} (${channel})`, targetPath, false);
-					}
-				});
-			} else {
-				setUI(`${bundledText()} (${channel})`, targetPath || "", false);
-			}
+			const version = targetPath && fs?.existsSync(targetPath) && await getYtDlpVersion(targetPath);
+			setUI(`${version || bundledText()} (${channel})`, targetPath || "");
 		}
 	}
 
 	function checkFfmpegAndFfprobe() {
+		const request = ++ffmpegVersionRequest;
 		const source = depFfmpegSource ? depFfmpegSource.value : currentFfmpegSource;
 
 		const ffmpegVerEl = getId("depFfmpegVersion");
@@ -1331,6 +1277,7 @@ function initDependenciesTab() {
 		const ffmpegPathEl = getId("depFfmpegPath");
 
 		const setFfmpegUI = (ver, p, isErr) => {
+			if (request !== ffmpegVersionRequest) return;
 			if (ffmpegVerEl) {
 				ffmpegVerEl.textContent = ver;
 				ffmpegVerEl.style.color = isErr ? "var(--red, #ff5555)" : "";
@@ -1338,6 +1285,7 @@ function initDependenciesTab() {
 			if (ffmpegPathEl) ffmpegPathEl.textContent = p;
 		};
 		const setFfprobeUI = (ver, isErr) => {
+			if (request !== ffmpegVersionRequest) return;
 			if (ffprobeVerEl) {
 				ffprobeVerEl.textContent = ver;
 				ffprobeVerEl.style.color = isErr ? "var(--red, #ff5555)" : "";
@@ -1463,11 +1411,8 @@ function initDependenciesTab() {
 		const versionEl = getId("depYtdlpVersion");
 		if (versionEl) versionEl.textContent = `Installing (${channelVal})...`;
 
-		let targetPath = localStorage.getItem("ytdlp");
-		if (!targetPath && homedir) {
-			const exeName = platform && platform() === "win32" ? "ytdlp.exe" : "ytdlp";
-			targetPath = join(homedir(), ".ytDownloader", exeName);
-		}
+		const exeName = platform() === "win32" ? "ytdlp.exe" : "ytdlp";
+		const targetPath = join(homedir(), ".ytDownloader", exeName);
 
 		if (window.electronAPI && window.electronAPI.YTDlpWrap && typeof window.electronAPI.YTDlpWrap.downloadFromGithub === "function") {
 			window.electronAPI.YTDlpWrap.downloadFromGithub(
@@ -1481,7 +1426,6 @@ function initDependenciesTab() {
 				},
 				channelVal
 			).then(() => {
-				localStorage.setItem("ytdlp", targetPath);
 				checkYtdlp();
 				window.dispatchEvent(new CustomEvent("ytdownloader-reload-binaries"));
 			}).catch((err) => {
@@ -1499,38 +1443,39 @@ function initDependenciesTab() {
 		checkJsRuntime();
 	};
 
-	if (depsTabInitialized) {
-		refreshDependenciesLabels();
-		return;
-	}
-	depsTabInitialized = true;
-
 	if (depYtdlpSource) {
-		depYtdlpSource.addEventListener("change", () => {
-			const sourceVal = depYtdlpSource.value;
-			localStorage.setItem("ytdlpSource", sourceVal);
-			if (sourceVal === "system") {
-				localStorage.removeItem("ytdlp");
-			}
+		const refreshYtdlpSource = () => {
+			const source = localStorage.getItem("ytdlpSource");
+			depYtdlpSource.value = source === "system" || source === "custom" ? source : "bundled";
 			syncSegmentedUI("depYtdlpSegmented", depYtdlpSource);
-			if (sourceVal === "bundled") {
-				if (depYtdlpChannelBox) depYtdlpChannelBox.style.display = "block";
-				let targetPath = localStorage.getItem("ytdlp");
-				if (!targetPath && homedir) {
-					const exeName = platform && platform() === "win32" ? "ytdlp.exe" : "ytdlp";
-					targetPath = join(homedir(), ".ytDownloader", exeName);
-				}
-				if (targetPath && fs && fs.existsSync && fs.existsSync(targetPath)) {
-					checkYtdlp();
+			if (depYtdlpChannelBox) depYtdlpChannelBox.style.display = depYtdlpSource.value === "bundled" ? "block" : "none";
+			checkYtdlp();
+		};
+
+		window.addEventListener("ytdownloader-ytdlp-source-changed", refreshYtdlpSource);
+		window.addEventListener("ytdownloader-ytdlp-updated", checkYtdlp);
+
+		depYtdlpSource.addEventListener("change", () => {
+			localStorage.setItem("ytdlpSource", depYtdlpSource.value);
+			refreshYtdlpSource();
+			window.dispatchEvent(new CustomEvent("ytdownloader-reload-binaries"));
+		});
+
+		getId("depYtdlpBrowse")?.addEventListener("click", async ({ currentTarget: browseButton }) => {
+			const sourceButtons = browseButton.parentElement.querySelectorAll("button");
+			sourceButtons.forEach((button) => { button.disabled = true; });
+			try {
+				const customPath = await selectCustomYtDlp(() => {
+					showPopup(window.i18n.__("invalidBinarySelected"), true);
+				});
+				if (customPath) {
+					refreshYtdlpSource();
 					window.dispatchEvent(new CustomEvent("ytdownloader-reload-binaries"));
-				} else {
-					// switchYtdlpChannel starts async download and dispatches ytdownloader-reload-binaries in its .then() when finished
-					switchYtdlpChannel(depYtdlpChannel ? depYtdlpChannel.value : "nightly");
 				}
-			} else {
-				if (depYtdlpChannelBox) depYtdlpChannelBox.style.display = "none";
-				checkYtdlp();
-				window.dispatchEvent(new CustomEvent("ytdownloader-reload-binaries"));
+			} catch (error) {
+				console.error("Could not select the yt-dlp executable:", error);
+			} finally {
+				sourceButtons.forEach((button) => { button.disabled = false; });
 			}
 		});
 	}
@@ -1585,6 +1530,7 @@ function initDependenciesTab() {
 		if (!container || !selectEl) return;
 		const buttons = container.querySelectorAll(".dep-segment-btn");
 		buttons.forEach((btn) => {
+			if (btn.id === "depYtdlpBrowse") return;
 			btn.addEventListener("click", () => {
 				const val = btn.dataset.value;
 				if (val && selectEl.value !== val) {
@@ -1642,9 +1588,6 @@ if (document.readyState === "loading") {
 }
 
 document.addEventListener("translations-loaded", () => {
-	if (window.i18n && typeof window.i18n.translatePage === "function") {
-		window.i18n.translatePage();
-	}
 	refreshDependenciesLabels();
 	refreshSystemProxyDisplay();
 	const cookieContainer = getId("cookieBlocksContainer");

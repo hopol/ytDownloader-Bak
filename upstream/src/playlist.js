@@ -170,6 +170,7 @@ const playlistDownloader = {
 			this.initUI();
 			this.loadInitialConfig();
 			this.initEventListeners();
+			this.initSelectiveList();
 
 			if (this.ui.pathDisplay) {
 				this.ui.pathDisplay.textContent = this.state.downloadDir;
@@ -186,13 +187,6 @@ const playlistDownloader = {
 		} else {
 			setup();
 		}
-
-		// Load translations when ready
-		document.addEventListener("translations-loaded", () => {
-			if (window.i18n && window.i18n.translatePage) {
-				window.i18n.translatePage();
-			}
-		});
 	},
 
 	loadInitialConfig() {
@@ -549,6 +543,7 @@ const playlistDownloader = {
 		this.selectiveState.url = url;
 		this.selectiveState.isFetching = true;
 		this.selectiveState.entries = [];
+		this.renderSelectiveItems();
 
 		if (this.ui.selectiveLoadingWrapper) this.ui.selectiveLoadingWrapper.style.display = "flex";
 		if (this.ui.selectiveIncorrectMsg) this.ui.selectiveIncorrectMsg.textContent = "";
@@ -586,6 +581,7 @@ const playlistDownloader = {
 		}
 
 		try {
+			await window.app.waitForYtDlpUpdate(getId("processingPlaylistSelective"));
 			const proc = wrap.exec(args, { shell: false });
 			let stdout = "";
 			let stderr = "";
@@ -661,12 +657,12 @@ const playlistDownloader = {
 							this.ui.selectiveChannel.textContent = this.selectiveState.channel;
 						}
 
-						this.renderSelectiveItems();
 						this.updateSelectiveStats();
 
 						if (this.ui.selectiveContent) {
 							this.ui.selectiveContent.style.display = "block";
 						}
+						this.renderSelectiveItems();
 						this._updateEmptyStateUI();
 					} else {
 						this.handleSelectiveError(
@@ -691,121 +687,155 @@ const playlistDownloader = {
 		}
 	},
 
-	renderSelectiveItems() {
-		if (!this.ui.selectiveItemsList) return;
-		this.ui.selectiveItemsList.innerHTML = "";
-		const fragment = document.createDocumentFragment();
-
-		this.selectiveState.entries.forEach((entry, index) => {
-			const card = document.createElement("div");
-			card.className = `selective-item-card ${entry.selected ? "" : "unselected"}`;
-			card.id = `sel_card_${index}`;
-
-			const isVideo = entry.type === "video";
-			const safeTitle = escapeHtml(entry.title);
-			const safeChannel = escapeHtml(entry.channel || "");
-			const rawThumb = entry.thumbnail && /^(https?:\/\/|\/\/|\/|\.\/|\.\.\/|data:|blob:)/i.test(entry.thumbnail)
-				? entry.thumbnail
-				: "../assets/images/thumb.png";
-			const safeThumb = escapeHtml(rawThumb);
-
-			card.innerHTML = `
-				<div class="selective-item-left">
-					<input type="checkbox" class="cb selective-cb" id="sel_cb_${index}" ${entry.selected ? "checked" : ""}>
-					<div class="selective-thumb-wrap">
-						<img src="${safeThumb}" alt="thumb" class="selective-thumb" crossorigin="anonymous">
-						${entry.durationStr ? `<span class="selective-duration">${entry.durationStr}</span>` : ""}
-					</div>
-				</div>
-				<div class="selective-item-info">
-					<div class="selective-item-title" title="${safeTitle}">${entry.index}. ${safeTitle}</div>
-					<div class="selective-item-meta">${safeChannel}</div>
-					<div class="selective-item-controls">
-						<select class="select-compact selective-type-select" id="sel_type_${index}">
-							<option value="video" ${isVideo ? "selected" : ""}>Video</option>
-							<option value="audio" ${!isVideo ? "selected" : ""}>Audio</option>
-						</select>
-
-						<select class="select-compact selective-res-select" id="sel_res_${index}" style="${isVideo ? "" : "display: none;"}">
-							<option value="best" ${entry.quality === "best" ? "selected" : ""}>Best</option>
-							<option value="4320" ${entry.quality === "4320" ? "selected" : ""}>8K (4320p)</option>
-							<option value="2160" ${entry.quality === "2160" ? "selected" : ""}>4K (2160p)</option>
-							<option value="1440" ${entry.quality === "1440" ? "selected" : ""}>1440p (2K)</option>
-							<option value="1080" ${entry.quality === "1080" ? "selected" : ""}>1080p (FHD)</option>
-							<option value="720" ${entry.quality === "720" ? "selected" : ""}>720p (HD)</option>
-							<option value="480" ${entry.quality === "480" ? "selected" : ""}>480p</option>
-							<option value="360" ${entry.quality === "360" ? "selected" : ""}>360p</option>
-							<option value="240" ${entry.quality === "240" ? "selected" : ""}>240p</option>
-							<option value="144" ${entry.quality === "144" ? "selected" : ""}>144p</option>
-							<option value="worst" ${entry.quality === "worst" ? "selected" : ""}>Worst</option>
-						</select>
-
-						<select class="select-compact selective-format-select" id="sel_fmt_${index}" style="${isVideo ? "" : "display: none;"}">
-							<option value="auto" ${entry.format === "auto" ? "selected" : ""}>Auto</option>
-							<option value="mp4" ${entry.format === "mp4" ? "selected" : ""}>MP4</option>
-							<option value="mkv" ${entry.format === "mkv" ? "selected" : ""}>MKV</option>
-							<option value="webm" ${entry.format === "webm" ? "selected" : ""}>WebM</option>
-						</select>
-
-						<select class="select-compact selective-audio-ext-select" id="sel_aext_${index}" style="${!isVideo ? "" : "display: none;"}">
-							<option value="mp3" ${entry.audioExt === "mp3" ? "selected" : ""}>MP3</option>
-							<option value="m4a" ${entry.audioExt === "m4a" ? "selected" : ""}>M4A</option>
-							<option value="opus" ${entry.audioExt === "opus" ? "selected" : ""}>OPUS</option>
-							<option value="wav" ${entry.audioExt === "wav" ? "selected" : ""}>WAV</option>
-							<option value="flac" ${entry.audioExt === "flac" ? "selected" : ""}>FLAC</option>
-							<option value="alac" ${entry.audioExt === "alac" ? "selected" : ""}>ALAC</option>
-						</select>
-					</div>
-
-					<div class="selective-item-status" id="sel_status_${index}" style="display: none;">
-						<div class="selective-prog-bar"><div class="selective-prog-fill" id="sel_bar_${index}"></div></div>
-						<span class="selective-prog-text" id="sel_txt_${index}">Ready</span>
-					</div>
-				</div>
-			`;
-
-			fragment.appendChild(card);
-
-			// Checkbox change listener
-			const cb = card.querySelector(`#sel_cb_${index}`);
-			cb?.addEventListener("change", (e) => {
-				entry.selected = e.target.checked;
-				if (entry.selected) {
-					card.classList.remove("unselected");
-				} else {
-					card.classList.add("unselected");
-				}
+	initSelectiveList() {
+		const list = this.ui.selectiveItemsList;
+		const viewport = list.closest(".main-content-wrapper");
+		list.addEventListener("change", ({ target }) => {
+			const card = target.closest(".selective-item-card");
+			const entry = this.selectiveState.entries[card?.dataset.index];
+			if (!entry) return;
+			if (target.matches(".selective-cb")) {
+				entry.selected = target.checked;
+				card.classList.toggle("unselected", !entry.selected);
 				this.updateSelectiveStats();
-			});
-
-			// Type change listener
-			const typeSelect = card.querySelector(`#sel_type_${index}`);
-			const resSelect = card.querySelector(`#sel_res_${index}`);
-			const fmtSelect = card.querySelector(`#sel_fmt_${index}`);
-			const aextSelect = card.querySelector(`#sel_aext_${index}`);
-
-			typeSelect?.addEventListener("change", (e) => {
-				entry.type = e.target.value;
-				const isVid = entry.type === "video";
-				if (resSelect) resSelect.style.display = isVid ? "inline-block" : "none";
-				if (fmtSelect) fmtSelect.style.display = isVid ? "inline-block" : "none";
-				if (aextSelect) aextSelect.style.display = !isVid ? "inline-block" : "none";
-			});
-
-			resSelect?.addEventListener("change", (e) => {
-				entry.quality = e.target.value;
-			});
-
-			fmtSelect?.addEventListener("change", (e) => {
-				entry.format = e.target.value;
-			});
-
-			aextSelect?.addEventListener("change", (e) => {
-				entry.audioExt = e.target.value;
-			});
+			} else if (target.matches(".selective-type-select")) {
+				entry.type = target.value;
+				for (const select of card.querySelectorAll(".selective-res-select, .selective-format-select")) {
+					select.style.display = entry.type === "video" ? "" : "none";
+				}
+				card.querySelector(".selective-audio-ext-select").style.display = entry.type === "audio" ? "" : "none";
+			} else if (target.matches(".selective-res-select")) entry.quality = target.value;
+			else if (target.matches(".selective-format-select")) entry.format = target.value;
+			else if (target.matches(".selective-audio-ext-select")) entry.audioExt = target.value;
 		});
 
-		this.ui.selectiveItemsList.appendChild(fragment);
+		const update = () => this.updateVisibleItems();
+		viewport.addEventListener("scroll", update, { passive: true });
+		const observer = new ResizeObserver(update);
+		observer.observe(viewport);
+		observer.observe(list);
+		getId("view-playlist").addEventListener("view-hidden", () => list.replaceChildren());
+	},
+
+	renderSelectiveItems() {
+		this.ui.selectiveItemsList.replaceChildren();
+		this.updateVisibleItems();
+	},
+
+	// Keep the full scroll range, but only mount visible cards and a small buffer.
+	updateVisibleItems() {
+		const list = this.ui.selectiveItemsList;
+		const entries = this.selectiveState.entries;
+		if (!list.offsetWidth) return;
+		const virtual = entries.length > 30;
+		// Reserve a second line for wrapping controls in a narrow window.
+		const stride = list.offsetWidth < 640 ? 216 : 152;
+		const top = list.getBoundingClientRect().top;
+		const start = virtual ? Math.max(0, Math.floor(-top / stride) - 4) : 0;
+		const end = virtual ? Math.min(entries.length, Math.ceil((innerHeight - top) / stride) + 4) : entries.length;
+		list.classList.toggle("virtual", virtual);
+		if (virtual) list.style.setProperty("--card-height", stride - 12 + "px");
+		list.style.height = virtual ? entries.length * stride - 12 + "px" : "";
+		this.itemStride = virtual ? stride : 0;
+
+		for (const card of Array.from(list.children)) {
+			const index = Number(card.dataset.index);
+			if (index < start || index >= end) card.remove();
+		}
+		let next = list.firstElementChild;
+		for (let index = start; index < end; index++) {
+			let card = next;
+			if (Number(next?.dataset.index) !== index) {
+				card = this.createSelectiveCard(entries[index], index);
+				list.insertBefore(card, next);
+			} else {
+				next = next.nextElementSibling;
+			}
+			if (virtual) card.style.top = index * stride + "px";
+		}
+	},
+
+	createSelectiveCard(entry, index) {
+		const card = document.createElement("div");
+		card.dataset.index = index;
+		card.className = `selective-item-card ${entry.selected ? "" : "unselected"}`;
+		card.id = `sel_card_${index}`;
+
+		const isVideo = entry.type === "video";
+		const safeTitle = escapeHtml(entry.title);
+		const safeChannel = escapeHtml(entry.channel || "");
+		const rawThumb = entry.thumbnail && /^(https?:\/\/|\/\/|\/|\.\/|\.\.\/|data:|blob:)/i.test(entry.thumbnail)
+			? entry.thumbnail
+			: "../assets/images/thumb.png";
+		const safeThumb = escapeHtml(rawThumb);
+
+		card.innerHTML = `
+			<div class="selective-item-left">
+				<input type="checkbox" class="cb selective-cb" id="sel_cb_${index}" ${entry.selected ? "checked" : ""}>
+				<div class="selective-thumb-wrap">
+					<img loading="lazy" src="${safeThumb}" alt="thumb" class="selective-thumb" crossorigin="anonymous">
+					${entry.durationStr ? `<span class="selective-duration">${entry.durationStr}</span>` : ""}
+				</div>
+			</div>
+			<div class="selective-item-info">
+				<div class="selective-item-title" title="${safeTitle}">${entry.index}. ${safeTitle}</div>
+				<div class="selective-item-meta">${safeChannel}</div>
+				<div class="selective-item-controls">
+					<select class="select-compact selective-type-select" id="sel_type_${index}">
+						<option value="video" ${isVideo ? "selected" : ""}>Video</option>
+						<option value="audio" ${!isVideo ? "selected" : ""}>Audio</option>
+					</select>
+
+					<select class="select-compact selective-res-select" id="sel_res_${index}" style="${isVideo ? "" : "display: none;"}">
+						<option value="best" ${entry.quality === "best" ? "selected" : ""}>Best</option>
+						<option value="4320" ${entry.quality === "4320" ? "selected" : ""}>8K (4320p)</option>
+						<option value="2160" ${entry.quality === "2160" ? "selected" : ""}>4K (2160p)</option>
+						<option value="1440" ${entry.quality === "1440" ? "selected" : ""}>1440p (2K)</option>
+						<option value="1080" ${entry.quality === "1080" ? "selected" : ""}>1080p (FHD)</option>
+						<option value="720" ${entry.quality === "720" ? "selected" : ""}>720p (HD)</option>
+						<option value="480" ${entry.quality === "480" ? "selected" : ""}>480p</option>
+						<option value="360" ${entry.quality === "360" ? "selected" : ""}>360p</option>
+						<option value="240" ${entry.quality === "240" ? "selected" : ""}>240p</option>
+						<option value="144" ${entry.quality === "144" ? "selected" : ""}>144p</option>
+						<option value="worst" ${entry.quality === "worst" ? "selected" : ""}>Worst</option>
+					</select>
+
+					<select class="select-compact selective-format-select" id="sel_fmt_${index}" style="${isVideo ? "" : "display: none;"}">
+						<option value="auto" ${entry.format === "auto" ? "selected" : ""}>Auto</option>
+						<option value="mp4" ${entry.format === "mp4" ? "selected" : ""}>MP4</option>
+						<option value="mkv" ${entry.format === "mkv" ? "selected" : ""}>MKV</option>
+						<option value="webm" ${entry.format === "webm" ? "selected" : ""}>WebM</option>
+					</select>
+
+					<select class="select-compact selective-audio-ext-select" id="sel_aext_${index}" style="${!isVideo ? "" : "display: none;"}">
+						<option value="mp3" ${entry.audioExt === "mp3" ? "selected" : ""}>MP3</option>
+						<option value="m4a" ${entry.audioExt === "m4a" ? "selected" : ""}>M4A</option>
+						<option value="opus" ${entry.audioExt === "opus" ? "selected" : ""}>OPUS</option>
+						<option value="wav" ${entry.audioExt === "wav" ? "selected" : ""}>WAV</option>
+						<option value="flac" ${entry.audioExt === "flac" ? "selected" : ""}>FLAC</option>
+						<option value="alac" ${entry.audioExt === "alac" ? "selected" : ""}>ALAC</option>
+					</select>
+				</div>
+
+				<div class="selective-item-status" id="sel_status_${index}" style="display: none;">
+					<div class="selective-prog-bar"><div class="selective-prog-fill" id="sel_bar_${index}"></div></div>
+					<span class="selective-prog-text" id="sel_txt_${index}"></span>
+				</div>
+			</div>
+		`;
+
+		this.paintSelectiveProgress(card, entry);
+		return card;
+	},
+
+	paintSelectiveProgress(card, entry) {
+		if (!card || !entry.progress) return;
+		card.querySelector(".selective-item-status").style.display = "flex";
+		card.classList.add("has-progress");
+		card.querySelector(".selective-prog-fill").style.width = entry.progress.percent + "%";
+		const label = card.querySelector(".selective-prog-text");
+		label.textContent = entry.progress.text;
+		label.title = entry.progress.text;
 	},
 
 	toggleSelectAll() {
@@ -906,6 +936,7 @@ const playlistDownloader = {
 		this.selectiveState.isDownloading = true;
 		this.selectiveState.isCancelled = false;
 		this.selectiveState.activeControllers = [];
+		const controllers = this.selectiveState.activeControllers;
 
 		if (this.ui.selectiveDownloadBtn) this.ui.selectiveDownloadBtn.style.display = "none";
 		if (this.ui.selectiveStopBtn) this.ui.selectiveStopBtn.style.display = "inline-flex";
@@ -937,21 +968,30 @@ const playlistDownloader = {
 		this.selectiveState.totalCount = totalSelected;
 		this.selectiveState.completedCount = 0;
 		this.updateSelectiveOverallProgress(0, totalSelected);
+		if (controllers !== this.selectiveState.activeControllers) return;
+		const updateWait = new AbortController();
+		controllers.push(updateWait);
+		await window.app.waitForYtDlpUpdate(this.ui.selectiveProgressStatus, updateWait.signal);
+		controllers.pop();
+		if (controllers !== this.selectiveState.activeControllers) return;
 
 		for (const [index, entry] of this.selectiveState.entries.entries()) {
 			if (!entry.selected) continue;
 			if (this.selectiveState.isCancelled) break;
 
-			const statusEl = document.getElementById(`sel_status_${index}`);
-			const barEl = document.getElementById(`sel_bar_${index}`);
-			const txtEl = document.getElementById(`sel_txt_${index}`);
-			const selCard = document.getElementById(`sel_card_${index}`);
-
-			scrollItemIntoView(selCard);
-
-			if (statusEl) statusEl.style.display = "flex";
-			if (barEl) barEl.style.width = "0%";
-			if (txtEl) txtEl.textContent = window.i18n ? window.i18n.__("downloading") : "Downloading...";
+			const list = this.ui.selectiveItemsList;
+			const cardId = "sel_card_" + index;
+			if (list.offsetWidth && isAutoScrollEnabled() && !getId(cardId) && this.itemStride) {
+				const viewport = list.closest(".main-content-wrapper");
+				viewport.scrollBy({ top: list.getBoundingClientRect().top + (index + 0.5) * this.itemStride - innerHeight / 2 });
+				this.updateVisibleItems();
+			}
+			scrollItemIntoView(getId(cardId));
+			const progress = (percent, text) => {
+				entry.progress = { percent, text };
+				this.paintSelectiveProgress(getId(cardId), entry);
+			};
+			progress(0, window.i18n.__("downloading"));
 
 			const abortController = new AbortController();
 			this.selectiveState.activeControllers.push(abortController);
@@ -1038,22 +1078,14 @@ const playlistDownloader = {
 					);
 
 					proc.on("progress", (prog) => {
-						if (barEl && prog.percent) {
-							barEl.style.width = `${prog.percent}%`;
-						}
-						if (txtEl) {
-							if (prog.percent === 100) {
-								txtEl.textContent = window.i18n ? window.i18n.__("processing") : "Processing...";
-							} else if (prog.percent) {
-								txtEl.textContent = `${prog.percent}% | ${prog.currentSpeed || "0"}`;
-							}
-						}
+						if (prog.percent) progress(prog.percent, prog.percent === 100
+							? window.i18n.__("processing")
+							: prog.percent + "% | " + (prog.currentSpeed || "0"));
 					});
 
 					proc.on("close", () => {
 						if (!this.selectiveState.isCancelled) {
-							if (barEl) barEl.style.width = "100%";
-							if (txtEl) txtEl.textContent = window.i18n ? window.i18n.__("fileSaved") : "Completed";
+							progress(100, window.i18n.__("fileSaved"));
 							entry.status = "completed";
 							this.selectiveState.completedCount = (this.selectiveState.completedCount || 0) + 1;
 							this.updateSelectiveOverallProgress(this.selectiveState.completedCount, totalSelected);
@@ -1075,9 +1107,9 @@ const playlistDownloader = {
 
 					proc.on("error", (err) => {
 						if (this.selectiveState.isCancelled) {
-							if (txtEl) txtEl.textContent = window.i18n ? window.i18n.__("cancel") : "Cancelled";
+							progress(0, window.i18n.__("cancel"));
 						} else {
-							if (txtEl) txtEl.textContent = err.message || "Error";
+							progress(0, err.message || window.i18n.__("errorNetworkOrUrl"));
 							entry.status = "error";
 							this.selectiveState.completedCount = (this.selectiveState.completedCount || 0) + 1;
 							this.updateSelectiveOverallProgress(this.selectiveState.completedCount, totalSelected);
@@ -1133,7 +1165,14 @@ const playlistDownloader = {
 			this.ui.selectiveErrorBtn.style.display = "inline-block";
 		}
 		if (this.ui.selectiveErrorDetails) {
-			this.ui.selectiveErrorDetails.innerHTML = `<strong>URL: ${url}</strong><br><br>${String(error)}`;
+			const urlLabel = document.createElement("strong");
+			urlLabel.textContent = `URL: ${url}`;
+			this.ui.selectiveErrorDetails.replaceChildren(
+				urlLabel,
+				document.createElement("br"),
+				document.createElement("br"),
+				String(error),
+			);
 		}
 		this._updateEmptyStateUI();
 	},
@@ -1185,11 +1224,14 @@ const playlistDownloader = {
 				this.state.url,
 			].filter(Boolean);
 
+			const { signal } = this.state.currentAbortController;
+			await window.app.waitForYtDlpUpdate(this.ui.playlistNameDisplay, signal);
+			if (signal.aborted) return;
 			console.log(`Command: ${this.state.ytDlpPath}`, allArgs.join(" "));
 			this.state.currentDownloadProcess = this.state.ytDlpWrap.exec(
 				allArgs,
 				{ shell: false },
-				this.state.currentAbortController.signal,
+				signal,
 			);
 
 			this.handleDownloadEvents(this.state.currentDownloadProcess, type);
@@ -1624,7 +1666,7 @@ const playlistDownloader = {
 
 		itemElement.innerHTML = `
 			<div class="itemIconBox playlist-thumb-container">
-				<img src="${safeThumbnail}" alt="${safeAlt}" class="itemIcon playlist-item-thumb" crossorigin="anonymous">
+				<img loading="lazy" src="${safeThumbnail}" alt="${safeAlt}" class="itemIcon playlist-item-thumb" crossorigin="anonymous">
 				<span class="playlist-type-badge">${safeTypeLabel}</span>
 			</div>
 			<div class="itemBody playlist-item-body">
@@ -1950,4 +1992,3 @@ const playlistDownloader = {
 };
 
 window.playlistDownloader = playlistDownloader;
-playlistDownloader.init();

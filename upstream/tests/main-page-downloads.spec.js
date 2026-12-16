@@ -1,4 +1,6 @@
 const { test, expect } = require("@playwright/test");
+const { chmod, mkdir, writeFile } = require("node:fs/promises");
+const { dirname, join } = require("node:path");
 const {
 	launchApp,
 	getExecutedCommands,
@@ -95,6 +97,39 @@ test.describe("Main Page Download Tests", () => {
 		expect(downloadCmd).toContain("-o");
 		expect(downloadCmd).toContain("--ffmpeg-location");
 		expect(downloadCmd.join(" ")).toContain("dQw4w9WgXcQ");
+	});
+
+	test("download thumbnail preserves URL characters in its src attribute", async () => {
+		const thumbnailUrl = 'https://thumbnail.example.test/cover"art.png?width=320&height=180';
+		await page.route("https://thumbnail.example.test/**", (route) => route.fulfill({
+			path: join(__dirname, "../assets/images/thumb.png"),
+			headers: { "Access-Control-Allow-Origin": "*" },
+		}));
+		await page.evaluate((thumbnail) => {
+			window.__mockMetadata.thumbnail = thumbnail;
+			window.electronAPI.clipboard.writeText(window.__mockMetadata.webpage_url);
+		}, thumbnailUrl);
+		await triggerClick(page, "pasteUrl");
+		await waitForInfoPanel(page);
+		await triggerClick(page, "videoDownload");
+
+		const thumbnail = page.locator(".itemIconBox.loaded .itemIcon");
+		await expect(thumbnail).toHaveAttribute("src", thumbnailUrl);
+		await expect(page.locator(".itemIconBox .openThumbBtn")).toHaveCount(1);
+	});
+
+	test("download thumbnail uses the fallback for a non-web URL", async () => {
+		await page.evaluate(() => {
+			window.__mockMetadata.thumbnail = "ftp://thumbnail.example.test/cover.png";
+			window.electronAPI.clipboard.writeText(window.__mockMetadata.webpage_url);
+		});
+		await triggerClick(page, "pasteUrl");
+		await waitForInfoPanel(page);
+		await triggerClick(page, "videoDownload");
+
+		const thumbnail = page.locator(".itemIconBox.loaded .itemIcon");
+		await expect(thumbnail).toHaveAttribute("src", "../assets/images/thumb.png");
+		await expect(page.locator(".itemIconBox .openThumbBtn")).toHaveCount(0);
 	});
 
 	test("audio download produces correct yt-dlp command", async () => {
@@ -1188,15 +1223,17 @@ test.describe("Main Page Download Tests", () => {
 		expect(downloadCmd.join(" ")).not.toContain("ffmpeg:-c:v libx264");
 	});
 
-	async function startMockYtDlpUpdate(page) {
-		await page.evaluate(() => {
+	async function startMockYtDlpUpdate(page, { executablePath, isManaged = true, brewPath } = {}) {
+		return page.evaluate(({ executablePath, isManaged, brewPath }) => {
 			const listeners = {};
 			const stdoutCbs = [];
+			let command;
 			window.__mockUpdateController = {
 				emitStdout: (text) => stdoutCbs.forEach((cb) => cb(text)),
 				emitClose: (code) => (listeners["close"] || []).forEach((cb) => cb(code)),
 			};
-			window.__mockSpawn = () => {
+			window.__mockSpawn = (file, args) => {
+				command = [file, ...args];
 				const proc = {
 					stdout: { on: (e, cb) => { if (e === "data") stdoutCbs.push(cb); } },
 					stderr: { on: () => {} },
@@ -1220,88 +1257,153 @@ test.describe("Main Page Download Tests", () => {
 				".ytDownloader",
 				window.electronAPI.platform() === "win32" ? "ytdlp.exe" : "ytdlp",
 			);
-			window.app._runBackgroundUpdate(managedPath, false);
-		});
+			if (brewPath) window.app._findYtDlpBrew = () => brewPath;
+			window.app._runBackgroundUpdate(executablePath || managedPath, isManaged);
+			return command;
+		}, { executablePath, isManaged, brewPath });
 	}
 
-	test("yt-dlp update download shows centered blocking popup and blocks actions until finished", async () => {
-		const testUrl = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
-		await page.evaluate((url) => {
-			window.electronAPI.clipboard.writeText(url);
-		}, testUrl);
-		await startMockYtDlpUpdate(page);
-
-		// Version check alone must not show blocking popup
-		await page.evaluate(() => {
-			window.__mockUpdateController.emitStdout("Current version: 2026.11.20\nLatest version: 2026.11.25\n");
-		});
-		expect(await page.locator("#popupBox").isVisible()).toBe(false);
-
-		// Once update download starts, centered blocking popup appears
-		await page.evaluate(() => {
-			window.__mockUpdateController.emitStdout("Updating to nightly@2026.11.25...\n");
-		});
-
-		await expect(page.locator("#popupBox")).toBeVisible();
-		await expect(page.locator("#popup")).toBeVisible();
-		await expect(page.locator("#popupSvg")).toBeVisible();
-		await expect(page.locator("#popupActions")).toBeHidden();
-		await expect(page.locator("#popupMessage")).toHaveText("Updating yt-dlp");
-
-		// Popup is centered and covers the viewport to block pointer actions
-		const boxMetrics = await page.evaluate(() => {
-			const backdrop = document.getElementById("popupBox").getBoundingClientRect();
-			const modal = document.getElementById("popup").getBoundingClientRect();
-			return {
-				backdropW: backdrop.width,
-				backdropH: backdrop.height,
-				winW: window.innerWidth,
-				winH: window.innerHeight,
-				modalCenterX: modal.left + modal.width / 2,
-				modalCenterY: modal.top + modal.height / 2,
+	test("a missing custom yt-dlp opens recovery with the saved path and a file picker", async () => {
+		await electronApp.evaluate(({ dialog }) => {
+			dialog.showOpenDialog = async () => {
+				globalThis.ytDlpRecoveryPickerOpened = true;
+				return { canceled: true, filePaths: [] };
 			};
 		});
-		expect(boxMetrics.backdropW).toBe(boxMetrics.winW);
-		expect(boxMetrics.backdropH).toBe(boxMetrics.winH);
-		expect(Math.abs(boxMetrics.modalCenterX - boxMetrics.winW / 2)).toBeLessThan(2);
-		expect(Math.abs(boxMetrics.modalCenterY - boxMetrics.winH / 2)).toBeLessThan(2);
 
-		// Pointer clicks behind overlay and Ctrl+V / getInfo are blocked while updating
-		await clearExecutedCommands(page);
-		await expect(page.click("#pasteUrl", { timeout: 400 })).rejects.toThrow();
-		await page.keyboard.press("Control+v");
-		await page.evaluate((url) => window.app.getInfo(url), testUrl);
-		expect(await getExecutedCommands(page, 0)).toEqual([]);
-
-		// Completing the update hides the blocking popup and restores normal actions
-		await page.evaluate(() => {
-			window.__mockUpdateController.emitStdout("Updated yt-dlp to nightly@2026.11.25\n");
-			window.__mockUpdateController.emitClose(0);
+		const missingPath = await page.evaluate(() => {
+			const path = window.electronAPI.join(window.electronAPI.tmpdir(), "missing-yt-dlp", crypto.randomUUID());
+			localStorage.setItem("ytdlpSource", "custom");
+			localStorage.setItem("ytdlpCustomPath", path);
+			void window.app._findOrDownloadYtDlp();
+			return path;
 		});
 
-		await expect(page.locator("#popupBox")).toBeHidden();
-		const isUpdatingAfter = await page.evaluate(() => window.app.state.isUpdatingYtDlp);
-		expect(isUpdatingAfter).toBe(false);
+		await expect(page.locator("#popupHint")).toHaveText(missingPath);
+		await page.locator("#popupBrowseBtn").click();
+		await expect.poll(() => electronApp.evaluate(() => globalThis.ytDlpRecoveryPickerOpened)).toBe(true);
+		await expect(page.locator("#popupBox")).toBeVisible();
+		expect(await page.evaluate(() => localStorage.getItem("ytdlpCustomPath"))).toBe(missingPath);
+	});
 
+	test("yt-dlp startup update uses the command for the resolved installation", async ({}, testInfo) => {
+		await page.evaluate(() => localStorage.setItem("ytdlpChannel", "stable"));
+		expect((await startMockYtDlpUpdate(page)).slice(1)).toEqual(["--update-to", "stable"]);
+		await page.evaluate(() => window.__mockUpdateController.emitClose(0));
+
+		const externalPath = testInfo.outputPath("custom tools", "yt-dlp");
+		await mkdir(dirname(externalPath), { recursive: true });
+		await writeFile(externalPath, "");
+		expect(await startMockYtDlpUpdate(page, {
+			executablePath: externalPath,
+			isManaged: false,
+		})).toEqual([externalPath, "--update"]);
+		await page.evaluate(() => window.__mockUpdateController.emitClose(1));
+		await expect(page.locator("#popupBox")).toBeHidden();
+
+		const brewPath = "/opt/homebrew/bin/brew";
+		expect(await startMockYtDlpUpdate(page, {
+			executablePath: "/opt/homebrew/bin/yt-dlp",
+			isManaged: false,
+			brewPath,
+		})).toEqual([brewPath, "upgrade", "yt-dlp"]);
+	});
+
+	test("read-only external yt-dlp skips the updater entirely", async ({}, testInfo) => {
+		const executablePath = testInfo.outputPath("yt-dlp");
+		await mkdir(dirname(executablePath), { recursive: true });
+		await writeFile(executablePath, "");
+		await chmod(executablePath, 0o444);
+		try {
+			const canWrite = await page.evaluate((path) => {
+				try {
+					window.electronAPI.accessSync(path, window.electronAPI.constants.W_OK);
+					return true;
+				} catch {
+					return false;
+				}
+			}, executablePath);
+			test.skip(canWrite, "The current user can write files marked read-only.");
+
+			expect(await startMockYtDlpUpdate(page, { executablePath, isManaged: false }))
+				.toBeUndefined();
+			await expect(page.locator("#ytDlpUpdateNotice")).toBeHidden();
+			expect(await page.evaluate(() => window.app.state.isUpdatingYtDlp)).toBe(false);
+		} finally {
+			await chmod(executablePath, 0o644);
+		}
+	});
+
+	test("yt-dlp update shows bottom-left progress and resumes a pasted link", async () => {
+		await page.evaluate(() => window.electronAPI.clipboard.writeText("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
+		await startMockYtDlpUpdate(page);
+		const notice = page.locator("#ytDlpUpdateNotice");
+		await page.evaluate(() => window.__mockUpdateController.emitStdout("Current version: 2026.11.20\n"));
+		await expect(notice).toBeHidden();
+
+		await page.evaluate(() => window.__mockUpdateController.emitStdout("Updating to nightly@2026.11.25...\n"));
+		await expect(notice).toBeVisible();
+		await expect(page.locator("#popupBox")).toBeHidden();
+		await expect(page.locator("#ytDlpUpdateProgress")).not.toHaveAttribute("value", /.*/);
+		await page.evaluate(() => {
+			window.__mockUpdateController.emitStdout("[download] 37.");
+			window.__mockUpdateController.emitStdout("5% of 10MiB\r");
+		});
+		await expect(page.locator("#ytDlpUpdatePercent")).toHaveText("37.5%");
+		await expect(page.locator("#ytDlpUpdateProgress")).toHaveJSProperty("value", 37.5);
+		const position = await notice.evaluate((element) => {
+			const rect = element.getBoundingClientRect();
+			return { left: rect.left, bottom: window.innerHeight - rect.bottom };
+		});
+		expect(position.left).toBeLessThan(50);
+		expect(position.bottom).toBeLessThan(60);
+
+		await clearExecutedCommands(page);
 		await page.click("#pasteUrl");
+		await expect(page.locator("#processing")).toContainText("Waiting for yt-dlp");
+		expect(await getExecutedCommands(page, 0)).toEqual([]);
+		await page.evaluate(() => window.__mockUpdateController.emitClose(0));
+		await expect(notice).toBeHidden();
 		await waitForInfoPanel(page);
 	});
 
-	test("yt-dlp update failure unblocks centered popup cleanly", async () => {
+	test("yt-dlp update failure releases queued downloads", async () => {
+		await page.evaluate(() => window.app.getInfo("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
+		await waitForInfoPanel(page);
+		await clearExecutedCommands(page);
 		await startMockYtDlpUpdate(page);
+		await page.evaluate(() => window.__mockUpdateController.emitStdout("Updating to nightly@2026.11.25...\n"));
+		await triggerClick(page, "videoDownload");
+		await expect(page.locator("#list .item")).toContainText("Waiting for yt-dlp");
+		expect(await getExecutedCommands(page, 0)).toEqual([]);
+		await page.evaluate(() => window.__mockUpdateController.emitClose(1));
+		await expect(page.locator("#ytDlpUpdateNotice")).toBeHidden();
+		await expect.poll(async () => (await getExecutedCommands(page, 0)).length).toBe(1);
+	});
+
+	test("yt-dlp update waits for active downloads to finish", async () => {
+		await page.evaluate(() => { window.app.state.currentDownloads = 1; });
+		expect(await startMockYtDlpUpdate(page)).toBeUndefined();
+		await page.evaluate(() => { window.app.state.currentDownloads = 0; });
+		await page.waitForFunction(() => window.app.updateProcessPath);
+		await page.evaluate(() => window.__mockUpdateController.emitClose(0));
+	});
+
+	test("a playlist cancelled during a yt-dlp update stays cancelled", async () => {
+		await startMockYtDlpUpdate(page);
+		await clearExecutedCommands(page);
 		await page.evaluate(() => {
-			window.__mockUpdateController.emitStdout("Updating to nightly@2026.11.25...\n");
+			window.__mockUpdateController.emitStdout("Updating to stable@2026.12.13...");
+			document.getElementById("playlistWin").click();
+			window.playlistDownloader.state.url = "https://www.youtube.com/playlist?list=PL123456789";
+			window.pendingPlaylist = window.playlistDownloader.startDownload("video");
 		});
-
-		await expect(page.locator("#popupBox")).toBeVisible();
-
-		await page.evaluate(() => {
-			window.__mockUpdateController.emitClose(1);
+		await expect(page.locator("#playlistName")).toContainText("Waiting for yt-dlp");
+		await page.evaluate(async () => {
+			window.playlistDownloader.stopDownload();
+			window.__mockUpdateController.emitClose(0);
+			await window.pendingPlaylist;
 		});
-
-		await expect(page.locator("#popupBox")).toBeHidden();
-		const isUpdatingAfter = await page.evaluate(() => window.app.state.isUpdatingYtDlp);
-		expect(isUpdatingAfter).toBe(false);
+		expect(await getExecutedCommands(page, 0)).toEqual([]);
 	});
 });
-
