@@ -1,8 +1,7 @@
-> Check out [YTDownloader RS](https://github.com/aandrew-me/ytdownloader_rs). It is a native port of ytDownloader, designed for faster startup, lower RAM usage, and a smaller disk footprint.
-
-<img src="https://github-production-user-asset-6210df.s3.amazonaws.com/66430340/238887646-33b4cba9-3c45-4042-83d1-b79e94a3a769.png" style="width:80px;">
+<img src="./resources/icon.png" style="width:80px;">
 
 # ytDownloader
+<a href="https://trendshift.io/repositories/15067?utm_source=repository-badge&amp;utm_medium=badge&amp;utm_campaign=badge-repository-15067" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/repositories/15067" alt="aandrew-me%2FytDownloader | Trendshift" width="250" height="55"/></a>
 
 [![Flathub](https://img.shields.io/flathub/downloads/io.github.aandrew_me.ytdn?label=Flathub%20downloads)](https://flathub.org/apps/details/me.aandrew.ytdownloader)
 [![GitHub downloads](https://img.shields.io/github/downloads/aandrew-me/ytdownloader/total?label=Github%20downloads)](https://github.com/aandrew-me/ytDownloader/releases)
@@ -27,6 +26,9 @@ A modern GUI video and audio downloader supporting [hundreds of sites](https://g
 <a href="https://github.com/aandrew-me/ytDownloader/releases/latest/download/YTDownloader_Mac_x64.dmg"><img src="https://cdn.jsdelivr.net/gh/aandrew-me/badges/download_mac_intel.png" style="width:200px;"></a>
 <a href="https://community.chocolatey.org/packages/ytdownloader"><img style="width:200px;" src="https://github-production-user-asset-6210df.s3.amazonaws.com/66430340/238886537-7b2769fe-bd62-4921-a0eb-edf2eb06216d.png" alt="Chocolatey"></a>
 
+
+> Check out [YTDownloader RS](https://github.com/aandrew-me/ytdownloader_rs). It is a native port of ytDownloader, designed for faster startup, lower RAM usage, and a smaller disk footprint.
+
 ## Features 🚀
 
 - **Video and audio downloads** from hundreds of sites, including YouTube, Facebook, Instagram, TikTok, and X/Twitter.
@@ -45,11 +47,14 @@ A modern GUI video and audio downloader supporting [hundreds of sites](https://g
 <!-- <img width="3198" height="1562" alt="ss-homepage" src="https://github.com/user-attachments/assets/89d484b0-9413-416c-9c3b-e322f6d93ca8" /> -->
 <details>
 <summary>More screenshots</summary>
-<img width="2672" height="1944" alt="ss-playlist" src="https://github.com/user-attachments/assets/00717c5b-39c3-4c47-a51c-855fa9d85673" />
+<!-- <img width="2672" height="1944" alt="ss-playlist" src="https://github.com/user-attachments/assets/00717c5b-39c3-4c47-a51c-855fa9d85673" />
 <img width="2456" height="1952" alt="ss-compressor" src="https://github.com/user-attachments/assets/b7907b1a-be3d-4910-b210-ddae9e4c215a" />
-<img width="2906" height="1804" alt="ss-settings" src="https://github.com/user-attachments/assets/cab933db-a591-4483-9ddc-8ff6cb3a94b9" />
-
-
+<img width="2906" height="1804" alt="ss-settings" src="https://github.com/user-attachments/assets/cab933db-a591-4483-9ddc-8ff6cb3a94b9" /> -->
+<img width="2696" height="2022" alt="playlist" src="https://github.com/user-attachments/assets/fb6abaea-3122-4243-953a-fd5a3c6c3cf7" />
+<img width="2440" height="1830" alt="compressor" src="https://github.com/user-attachments/assets/3abc14ed-ddec-4a57-abaa-90d5439fa4a4" />
+<img width="2304" height="1728" alt="search" src="https://github.com/user-attachments/assets/07f9c422-72b8-4d08-8d02-d8fb2666b1a9" />
+<img width="2440" height="1830" alt="formats" src="https://github.com/user-attachments/assets/accc43cc-b4f1-4ec0-a223-4c701a400551" />
+<img width="2216" height="1662" alt="settings" src="https://github.com/user-attachments/assets/5ab0e515-ec35-4771-8882-a5a03fc4abe9" />
 </details>
 
 
@@ -208,3 +213,6 @@ npx electron-builder -l appimage
 ```
 
 It will just create a linux appimage build.
+
+## Supporting 
+You can support by donating [here](https://support-andrew.netlify.app/).
