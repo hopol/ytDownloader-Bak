@@ -1,3 +1,4 @@
+import { importsReady, readImports, saveImports } from "./browser.js";
 import { getId, showPopup, escapeHtml, getYtDlpVersion, findSystemYtDlp, selectCustomYtDlp } from "./utils.js";
 
 const {
@@ -15,7 +16,8 @@ const {
 	windowsStore,
 } = window.electronAPI;
 
-function initPreferencesUI() {
+function initPreferencesUI(syncTemplateTarget) {
+	const scrollPane = getId("view-preferences").closest(".main-content-wrapper");
 	const tabButtons = document.querySelectorAll(".tab-btn");
 	const tabContents = document.querySelectorAll(".tab-content");
 
@@ -25,6 +27,7 @@ function initPreferencesUI() {
 			tabContents.forEach((content) => content.classList.remove("active"));
 
 			button.classList.add("active");
+			scrollPane.scrollTop = 0;
 			const targetTab = getId(`${button.dataset.tab}Tab`);
 			if (targetTab) targetTab.classList.add("active");
 			if (button.dataset.tab === "dependencies") initDependenciesTab();
@@ -33,8 +36,19 @@ function initPreferencesUI() {
 
 	const searchInput = getId("settingsSearch");
 	if (searchInput) {
-		searchInput.addEventListener("input", (e) => {
-			const query = e.target.value.toLowerCase().trim();
+		const emptyState = getId("settingsEmpty");
+		function clearSearch() {
+			searchInput.value = "";
+			searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+			searchInput.focus();
+		}
+		getId("settingsSearchReset").addEventListener("click", clearSearch);
+		getId("clearSettingsSearch").addEventListener("click", clearSearch);
+		searchInput.addEventListener("input", () => {
+			scrollPane.scrollTop = 0;
+			const term = searchInput.value.trim();
+			const query = term.toLowerCase();
+			let hasMatches = false;
 			const tabContainer = document.querySelector(".tab-container");
 			const tabContents = document.querySelectorAll(".tab-content");
 			const structuralSections = document.querySelectorAll(".settings-section, .dep-card");
@@ -96,6 +110,7 @@ function initPreferencesUI() {
 					}
 
 					if (visibleChildrenCount > 0 || headerMatches) {
+						hasMatches = true;
 						if (section.matches(".dep-card")) initDependenciesTab();
 						section.classList.remove("item-hidden");
 					} else {
@@ -114,11 +129,18 @@ function initPreferencesUI() {
 					)
 					.forEach((item) => item.classList.remove("item-hidden"));
 			}
+			emptyState.hidden = !term || hasMatches;
+			if (!emptyState.hidden) {
+				getId("settingsEmptyHint").textContent = window.i18n.__("settingsEmptyHint")
+					.replace("{query}", () => term);
+			}
+			syncTemplateTarget();
 		});
 	}
 }
 
 function initPreferences() {
+	initPreferencesUI(syncTemplateTarget);
 	let downloadPath =
 		localStorage.getItem("downloadPath") || (homedir ? join(homedir(), "Downloads") : "");
 	const updateAllPathDisplays = (pathVal) => {
@@ -128,8 +150,8 @@ function initPreferences() {
 	};
 	updateAllPathDisplays(downloadPath);
 
-	getId("back")?.addEventListener("click", () => {
-		flushPendingCookieSync();
+	getId("back")?.addEventListener("click", async () => {
+		await flushCookieSave();
 		ipcRenderer.send("close-secondary");
 	});
 
@@ -235,123 +257,49 @@ function initPreferences() {
 	}
 
 	let cookieBlocks = [];
+	let deletingCookies = false;
 
-	function loadCookieBlocks() {
+	function showStorageError(failed) {
+		getId("cookieStorageError").hidden = !failed;
+		getId("cookieEncrypted").hidden = failed;
+	}
+
+	let loaded = false;
+	async function loadCookieBlocks() {
+		if (loaded) return;
+		loaded = true;
+		getId("addCookieBlockBtn").disabled = true;
 		try {
-			const rawBlocks = localStorage.getItem("netscapeCookieBlocks");
-			if (rawBlocks) {
-				const parsed = JSON.parse(rawBlocks);
-				if (Array.isArray(parsed)) {
-					cookieBlocks = parsed.map((item) => {
-						if (typeof item === "string") {
-							return { id: Date.now().toString() + Math.random(), content: item };
-						}
-						return item;
-					});
-				}
-			}
-		} catch (e) {
-			cookieBlocks = [];
-		}
-
-		const savedNetscapeCookies = localStorage.getItem("netscapeCookies") || "";
-
-		if (!Array.isArray(cookieBlocks) || cookieBlocks.length === 0) {
-			if (savedNetscapeCookies.trim().length > 0) {
-				cookieBlocks = [
-					{ id: Date.now().toString(), content: savedNetscapeCookies },
-				];
-			} else {
-				cookieBlocks = [{ id: Date.now().toString(), content: "" }];
-			}
+			showStorageError(await importsReady);
+			const items = await readImports();
+			cookieBlocks = (items.length ? items : [""]).map(content => ({ content }));
+			renderCookieBlocks();
+			updateDeleteButton();
+			getId("addCookieBlockBtn").disabled = false;
+		} catch {
+			showStorageError(true);
 		}
 	}
 
-	let syncTimer = null;
-	let cachedCookiesPath = null;
-
-	async function getCookiesPathCached() {
-		if (!cachedCookiesPath && ipcRenderer && ipcRenderer.invoke) {
-			try {
-				cachedCookiesPath = await ipcRenderer.invoke("get-cookies-path");
-			} catch (err) {
-				console.error("Failed to get cookies path:", err);
-			}
-		}
-		return cachedCookiesPath;
+	let cookieSaveTimer;
+	function flushCookieSave() {
+		if (cookieSaveTimer !== undefined) return saveCookieBlocks();
 	}
 
-	async function syncCookiesToFile() {
+	getId("view-preferences").addEventListener("view-hidden", flushCookieSave);
+	document.addEventListener("visibilitychange", flushCookieSave);
+	window.addEventListener("pagehide", flushCookieSave);
+
+	async function saveCookieBlocks() {
+		clearTimeout(cookieSaveTimer);
+		cookieSaveTimer = undefined;
+		updateDeleteButton();
 		try {
-			const cookiesPath = await getCookiesPathCached();
-			if (!cookiesPath) return;
-
-			const latestCombined = localStorage.getItem("netscapeCookies") || "";
-
-			if (!latestCombined || !latestCombined.trim()) {
-				if (fs && fs.existsSync && fs.existsSync(cookiesPath)) {
-					try {
-						fs.unlinkSync(cookiesPath);
-					} catch (e) {
-						fs.writeFileSync(cookiesPath, "", {
-							encoding: "utf8",
-							mode: 0o600,
-						});
-					}
-				}
-			} else {
-				if (fs && fs.writeFileSync) {
-					fs.writeFileSync(cookiesPath, latestCombined, {
-						encoding: "utf8",
-						mode: 0o600,
-					});
-				}
-			}
-		} catch (err) {
-			console.error("Failed to save cookies.txt:", err);
+			showStorageError(await saveImports(cookieBlocks.map(block => block.content)));
+		} catch {
+			showStorageError(true);
 		}
 	}
-
-	function saveAndSyncCookieBlocks(immediate = false) {
-		localStorage.setItem("netscapeCookieBlocks", JSON.stringify(cookieBlocks));
-		const combinedText = cookieBlocks
-			.map((b) => (b && b.content ? b.content.trim() : ""))
-			.filter(Boolean)
-			.join("\n\n");
-		localStorage.setItem("netscapeCookies", combinedText);
-
-		if (immediate) {
-			if (syncTimer) {
-				clearTimeout(syncTimer);
-				syncTimer = null;
-			}
-			syncCookiesToFile();
-		} else {
-			if (syncTimer) clearTimeout(syncTimer);
-			syncTimer = setTimeout(() => {
-				syncTimer = null;
-				syncCookiesToFile();
-			}, 300);
-		}
-	}
-
-	function flushPendingCookieSync() {
-		if (syncTimer) {
-			clearTimeout(syncTimer);
-			syncTimer = null;
-			syncCookiesToFile();
-		}
-	}
-
-	window.addEventListener("beforeunload", () => {
-		flushPendingCookieSync();
-	});
-
-	document.addEventListener("visibilitychange", () => {
-		if (document.visibilityState === "hidden") {
-			flushPendingCookieSync();
-		}
-	});
 
 	function renderCookieBlocks() {
 		const container = getId("cookieBlocksContainer");
@@ -389,11 +337,12 @@ function initPreferences() {
 					: "Remove";
 			removeBtn.textContent = removeText;
 			removeBtn.addEventListener("click", () => {
+				if (deletingCookies) return;
 				cookieBlocks.splice(index, 1);
 				if (cookieBlocks.length === 0) {
-					cookieBlocks.push({ id: Date.now().toString(), content: "" });
+					cookieBlocks.push({ content: "" });
 				}
-				saveAndSyncCookieBlocks(true);
+				saveCookieBlocks();
 				renderCookieBlocks();
 			});
 
@@ -412,8 +361,11 @@ function initPreferences() {
 			textarea.value = block.content || "";
 
 			textarea.addEventListener("input", (e) => {
+				if (deletingCookies) return;
 				block.content = e.target.value;
-				saveAndSyncCookieBlocks(false);
+				updateDeleteButton();
+				clearTimeout(cookieSaveTimer);
+				cookieSaveTimer = setTimeout(saveCookieBlocks, 300);
 				const updatedDomains = extractDomainsFromNetscape(block.content);
 				if (updatedDomains.length > 0) {
 					badge.textContent = `🌐 ${updatedDomains.join(", ")}`;
@@ -431,16 +383,55 @@ function initPreferences() {
 	}
 
 	getId("addCookieBlockBtn")?.addEventListener("click", () => {
-		cookieBlocks.push({ id: Date.now().toString(), content: "" });
-		saveAndSyncCookieBlocks(true);
+		if (deletingCookies) return;
+		cookieBlocks.push({ content: "" });
+		saveCookieBlocks();
 		renderCookieBlocks();
 	});
 
 	getId("addCookieBlockBtn")?.addEventListener("ytdownloader-refresh-blocks", () => {
-		renderCookieBlocks();
+		if (!deletingCookies) renderCookieBlocks();
 	});
 
+	const deleteImported = getId("deleteImportedCookies");
+	function updateDeleteButton() {
+		deleteImported.disabled = deletingCookies || (cookieBlocks.length > 0 && !cookieBlocks.some(block => block.content.trim()));
+	}
+
+	deleteImported.addEventListener("click", async () => {
+		if (deletingCookies || !confirm(window.i18n.__("deleteImportedConfirm"))) return;
+		deletingCookies = true;
+		for (const control of netscapeCookiesBox.querySelectorAll("textarea, button")) {
+			control.disabled = true;
+		}
+		try {
+			await flushCookieSave();
+			await saveImports([]);
+			showStorageError(false);
+			cookieBlocks = [{ content: "" }];
+		} catch (error) {
+			console.error("Failed to remove imported cookies", error);
+			showPopup(window.i18n.__("tryAgain"), true);
+		} finally {
+			deletingCookies = false;
+			renderCookieBlocks();
+			// An unreadable store has no editable blocks until clearing succeeds.
+			getId("addCookieBlockBtn").disabled = !cookieBlocks.length;
+			updateDeleteButton();
+		}
+	});
+
+	function updateBrowserHint() {
+		const chromium = ["chrome", "chromium", "edge", "brave", "vivaldi"];
+		getId("windowsCookieHint").hidden = platform() !== "win32"
+			|| cookieSourceSelect.value !== "browser" || !chromium.includes(getId("browser").value);
+	}
+
 	function updateCookieSourceUI(source) {
+		for (const note of document.querySelectorAll("#cookieSourceInfo [data-source]")) {
+			note.hidden = note.dataset.source !== source;
+		}
+		updateBrowserHint();
 		if (flatpakEl) {
 			flatpakEl.style.display =
 				env && env.FLATPAK_ID && source === "browser" ? "block" : "none";
@@ -452,8 +443,6 @@ function initPreferences() {
 			if (browserSelectBox) browserSelectBox.style.display = "none";
 			if (netscapeCookiesBox) netscapeCookiesBox.style.display = "flex";
 			loadCookieBlocks();
-			renderCookieBlocks();
-			saveAndSyncCookieBlocks(true);
 		} else {
 			if (browserSelectBox) browserSelectBox.style.display = "none";
 			if (netscapeCookiesBox) netscapeCookiesBox.style.display = "none";
@@ -476,8 +465,10 @@ function initPreferences() {
 	const savedBrowser = localStorage.getItem("browser") || "chrome";
 	if (getId("browser")) {
 		getId("browser").value = savedBrowser;
+		updateBrowserHint();
 		getId("browser").addEventListener("change", (e) => {
 			localStorage.setItem("browser", e.target.value);
+			updateBrowserHint();
 		});
 	}
 
@@ -792,7 +783,6 @@ function initPreferences() {
 		backdropEl.scrollLeft = inputEl.scrollLeft;
 	}
 
-	// Dynamic configuration fields abstractions helper function
 	function bindInputToStorage(inputId, storageKey, fallbackValue, resetId, backdropId) {
 		const inputEl = getId(inputId);
 		if (!inputEl) return;
@@ -802,11 +792,16 @@ function initPreferences() {
 			inputEl.value = savedVal;
 		}
 
-		const updateInput = () => {
-			localStorage.setItem(storageKey, inputEl.value);
+		const reset = getId(resetId);
+		function renderTemplate() {
+			reset.disabled = inputEl.value === fallbackValue;
 			if (backdropId) {
 				updateInputHighlight(inputId, backdropId);
 			}
+		}
+		const updateInput = () => {
+			localStorage.setItem(storageKey, inputEl.value);
+			renderTemplate();
 		};
 		inputEl.addEventListener("input", updateInput);
 		inputEl.addEventListener("change", updateInput);
@@ -819,19 +814,12 @@ function initPreferences() {
 			inputEl.addEventListener("focus", () => updateInputHighlight(inputId, backdropId));
 		}
 
-		if (resetId) {
-			getId(resetId)?.addEventListener("click", () => {
-				inputEl.value = fallbackValue;
-				localStorage.setItem(storageKey, fallbackValue);
-				if (backdropId) {
-					updateInputHighlight(inputId, backdropId);
-				}
-			});
-		}
-
-		if (backdropId) {
-			updateInputHighlight(inputId, backdropId);
-		}
+		reset.addEventListener("click", () => {
+			inputEl.value = fallbackValue;
+			updateInput();
+			inputEl.focus();
+		});
+		renderTemplate();
 	}
 
 	bindInputToStorage(
@@ -864,22 +852,24 @@ function initPreferences() {
 	);
 
 	// Output template input tracker and Ctrl+Z preserving inserter
-	let lastFocusedTemplateInput = getId("filenameTemplateVideo") || getId("filenameTemplateAudio");
-	const templateInputIds = [
-		"filenameTemplateAudio",
-		"filenameTemplateVideo",
-		"filenameFormat",
-		"foldernameFormat",
-	];
-
-	templateInputIds.forEach((id) => {
-		const el = getId(id);
-		if (el) {
-			el.addEventListener("focus", () => {
-				lastFocusedTemplateInput = el;
-			});
+	const templates = [...document.querySelectorAll("#outputTemplateBox .highlighted-template-input")];
+	let templateTarget;
+	function syncTemplateTarget(input = templateTarget) {
+		const visible = el => !el.closest(".item-hidden");
+		templateTarget = input && visible(input) ? input : templates.find(visible);
+		for (const el of templates) {
+			el.closest(".outputTemplateItem").classList.toggle("is-target", el === templateTarget);
 		}
-	});
+		if (!templateTarget) return;
+		const label = templateTarget.closest(".outputTemplateItem").querySelector(".template-item-header span");
+		const target = getId("templateTarget");
+		target.dataset.translate = label.dataset.translate;
+		target.textContent = window.i18n.__(label.dataset.translate);
+	}
+	for (const el of templates) {
+		el.addEventListener("focus", () => syncTemplateTarget(el));
+	}
+	syncTemplateTarget();
 
 	function insertTextIntoInput(targetInput, textToInsert) {
 		if (!targetInput) return;
@@ -905,10 +895,7 @@ function initPreferences() {
 		chip.addEventListener("click", () => {
 			const tag = chip.getAttribute("data-tag");
 			if (!tag) return;
-			const targetInput =
-				lastFocusedTemplateInput ||
-				getId("filenameTemplateVideo") ||
-				getId("filenameTemplateAudio");
+			const targetInput = templateTarget;
 			insertTextIntoInput(targetInput, tag);
 		});
 	});
@@ -917,10 +904,7 @@ function initPreferences() {
 		btn.addEventListener("click", () => {
 			const preset = btn.getAttribute("data-preset");
 			if (!preset) return;
-			const targetInput =
-				lastFocusedTemplateInput ||
-				getId("filenameTemplateVideo") ||
-				getId("filenameTemplateAudio");
+			const targetInput = templateTarget;
 			if (!targetInput) return;
 
 			targetInput.focus();
@@ -1000,6 +984,22 @@ function initPreferences() {
 			if (onChangeCallback) onChangeCallback(cb.checked);
 		});
 	}
+
+	const acceleration = getId("hardwareAcceleration");
+	async function syncAcceleration(enabled) {
+		acceleration.disabled = true;
+		try {
+			acceleration.checked = await ipcRenderer.invoke("hardware-acceleration", enabled);
+		} catch (error) {
+			console.error(error);
+			if (enabled !== undefined) acceleration.checked = !enabled;
+			showPopup(window.i18n.__("tryAgain"), true);
+		} finally {
+			acceleration.disabled = false;
+		}
+	}
+	syncAcceleration();
+	acceleration.addEventListener("change", () => syncAcceleration(acceleration.checked));
 
 	bindCheckboxToStorage(
 		"closeToTray",
@@ -1143,7 +1143,11 @@ function initPreferences() {
 		});
 	}
 
-	bindCheckboxToStorage("autoUpdateDisabled", "autoUpdate", "false", "true");
+	bindCheckboxToStorage("autoUpdateEnabled", "autoUpdate", "true", "false", null, true);
+	ipcRenderer.once("version", (_, version) => {
+		getId("installedVersion").textContent = version;
+	});
+	ipcRenderer.send("get-version");
 	bindCheckboxToStorage("showMoreFormats", "showMoreFormats", "true", "false");
 	bindCheckboxToStorage("embedThumbnail", "embedThumbnail", "true", "false", null, true);
 
@@ -1212,7 +1216,21 @@ function initDependenciesTab() {
 
 	const notFoundText = () => (window.i18n ? window.i18n.__("notFound") : "Not found");
 	const bundledText = () => (window.i18n ? window.i18n.__("bundled") : "Bundled");
-	const isTestMode = window.electronAPI && window.electronAPI.isTest;
+	const isTestMode = window.electronAPI?.isTest && window.__mockYtDlp;
+
+	function setDependencyPath(el, path) {
+		if (!el) return;
+		el.textContent = path;
+		el.title = path;
+		el.parentElement.querySelector(".copy-path").disabled = !path || path === notFoundText();
+	}
+	document.querySelectorAll(".copy-path").forEach(button => {
+		button.addEventListener("click", async () => {
+			const path = button.parentElement.querySelector(".path").textContent;
+			const copied = await window.electronAPI.clipboard.writeText(path).catch(() => false);
+			showPopup(window.i18n.__(copied ? "copiedText" : "tryAgain"), !copied);
+		});
+	});
 
 	let ytdlpVersionRequest = 0;
 	let ffmpegVersionRequest = 0;
@@ -1232,7 +1250,7 @@ function initDependenciesTab() {
 				versionEl.textContent = versionText;
 				versionEl.style.color = isError ? "var(--red, #ff5555)" : "";
 			}
-			if (pathEl) pathEl.textContent = pathText;
+			setDependencyPath(pathEl, pathText);
 			if (legacyVerEl) legacyVerEl.textContent = versionText;
 			if (legacyPathEl) legacyPathEl.textContent = pathText;
 		};
@@ -1282,7 +1300,7 @@ function initDependenciesTab() {
 				ffmpegVerEl.textContent = ver;
 				ffmpegVerEl.style.color = isErr ? "var(--red, #ff5555)" : "";
 			}
-			if (ffmpegPathEl) ffmpegPathEl.textContent = p;
+			setDependencyPath(ffmpegPathEl, p);
 		};
 		const setFfprobeUI = (ver, isErr) => {
 			if (request !== ffmpegVersionRequest) return;
@@ -1576,15 +1594,10 @@ function initDependenciesTab() {
 	refreshDependenciesLabels();
 }
 
-function startPreferences() {
-	initPreferencesUI();
-	initPreferences();
-}
-
 if (document.readyState === "loading") {
-	document.addEventListener("DOMContentLoaded", startPreferences);
+	document.addEventListener("DOMContentLoaded", initPreferences);
 } else {
-	startPreferences();
+	initPreferences();
 }
 
 document.addEventListener("translations-loaded", () => {

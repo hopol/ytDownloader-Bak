@@ -63,20 +63,21 @@ const DEFAULT_MOCK_METADATA = {
 /**
  * Launches the Electron app headlessly with pre-injected yt-dlp/ffmpeg mocking script so initial config uses the mock.
  */
-async function launchApp(customLocalStorage = {}, customMetadata = DEFAULT_MOCK_METADATA, targetPage = null) {
-	const testUserDataDir = path.join(os.tmpdir(), `ytdownloader-test-userdata-${crypto.randomUUID()}`);
+async function launchApp(customLocalStorage = {}, customMetadata = DEFAULT_MOCK_METADATA, targetPage = null, options = {}) {
+	const testUserDataDir = options.userDataDir ?? path.join(os.tmpdir(), `ytdownloader-test-userdata-${crypto.randomUUID()}`);
 	if (!fs.existsSync(testUserDataDir)) {
 		fs.mkdirSync(testUserDataDir, { recursive: true });
 	}
 
 	const app = await electron.launch({
+		executablePath: options.executablePath,
 		args: [
 			path.join(__dirname, "../../main.js"),
 			`--user-data-dir=${testUserDataDir}`,
 			"--is-test",
 			"--headless",
 			"--no-sandbox",
-			"--disable-gpu",
+			...(options.testAcceleration ? [] : ["--disable-gpu"]),
 		],
 		env: (() => {
 			const e = { ...process.env, NODE_ENV: "test", YTDOWNLOADER_TEST: "true" };
@@ -168,6 +169,19 @@ async function launchApp(customLocalStorage = {}, customMetadata = DEFAULT_MOCK_
 			setTimeout(() => {
 				if (isClosed) return;
 				if (args.includes("-j") || args.includes("-J")) {
+					if (window.__mockMetadataError) {
+						stderrCbs.forEach((cb) => cb(window.__mockMetadataError));
+						(callbacks.close || []).forEach((cb) => cb(1));
+						return;
+					}
+					if (window.__mockSearch && args.at(-1).startsWith("ytsearch")) {
+						const start = Number(args[args.indexOf("--playlist-start") + 1]);
+						const end = Number(args.at(-1).match(/^ytsearch(\d+)/)[1]);
+						const rows = window.__mockSearch.slice(start - 1, end);
+						stdoutCbs.forEach(cb => cb(rows.map(item => JSON.stringify(item)).join("\n")));
+						(callbacks.close || []).forEach(cb => cb(0));
+						return;
+					}
 					if (args.includes("--flat-playlist")) {
 						if (window.__mockPlaylistError) {
 							stderrCbs.forEach((cb) => cb(window.__mockPlaylistError));
@@ -206,16 +220,23 @@ async function launchApp(customLocalStorage = {}, customMetadata = DEFAULT_MOCK_
 					args.includes("--load-info-json") &&
 					window.__mockFailOnLoadInfoJson
 				) {
+					const emitError = window.__mockFailOnLoadInfoJson === "error";
 					window.__mockFailOnLoadInfoJson = false;
-					(callbacks["close"] || []).forEach((cb) => cb(1));
+					if (emitError) (callbacks.error || []).forEach(cb => cb(new Error("Info JSON failed")));
+					else (callbacks.close || []).forEach(cb => cb(1));
 				} else {
+					for (const index of window.__mockPlaylistIndices?.(args) || []) {
+						const info = "[Item info]:::" + index + ":::Video:::NA:::10";
+						(callbacks.ytDlpEvent || []).forEach(cb => cb("Exec", info));
+					}
 					stdoutCbs.forEach((cb) =>
 						cb("[download] Destination: mock_download_file.mp4\n"),
 					);
 					(callbacks["progress"] || []).forEach((cb) =>
 						cb({ percent: 50, currentSpeed: "2.5MiB/s" }),
 					);
-					(callbacks["ytDlpEvent"] || []).forEach((cb) => cb());
+					(callbacks["ytDlpEvent"] || []).forEach((cb) => cb("download", "Destination: mock_download_file.mp4"));
+					if (window.__mockDownloadStderr) stderrCbs.forEach(cb => cb(window.__mockDownloadStderr));
 					if (!window.__mockStayInProgress) {
 						(callbacks["progress"] || []).forEach((cb) =>
 							cb({ percent: 100 }),
@@ -235,6 +256,7 @@ async function launchApp(customLocalStorage = {}, customMetadata = DEFAULT_MOCK_
 		};
 
 		window.__mockYtDlp = {
+			canUseBreakMatchFilters: async () => true,
 			exec: (args, options, abortSignal) =>
 				createMockProcess(args, options, abortSignal),
 			execPromise: async () => JSON.stringify(window.__mockMetadata),
@@ -287,6 +309,12 @@ async function launchApp(customLocalStorage = {}, customMetadata = DEFAULT_MOCK_
 							"Duration: 00:01:00.00, start: 0.00, bitrate: 1000 kb/s\nframe=100 fps=30 q=23.0 size=1000kB time=00:00:30.00 bitrate=270.0kbits/s speed=1.5x",
 						),
 					);
+				}
+				if (window.__mockCompressionError && !args.includes("-show_entries")) {
+					stderrCbs.forEach((cb) => cb(window.__mockCompressionError));
+					(callbacks.exit || []).forEach((cb) => cb(1));
+					(callbacks.close || []).forEach((cb) => cb(1));
+					return;
 				}
 				(callbacks["exit"] || []).forEach((cb) => cb(0));
 				(callbacks["close"] || []).forEach((cb) => cb(0));

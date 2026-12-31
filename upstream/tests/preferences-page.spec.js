@@ -1,5 +1,8 @@
+const fs = require("node:fs");
+const { join } = require("node:path");
 const { test, expect } = require("@playwright/test");
 const os = require("os");
+const { basename } = require("node:path");
 const { launchApp } = require("./helpers/electronApp");
 
 test.describe("Preferences Page Tests", () => {
@@ -47,6 +50,15 @@ test.describe("Preferences Page Tests", () => {
 	test("dependencies settings options update localStorage and toggle channel visibility", async () => {
 		await page.click('button[data-tab="dependencies"]');
 		await expect(page.locator("#dependenciesTab")).toHaveClass(/active/);
+
+		for (const id of ["depYtdlpPath", "depFfmpegPath"]) {
+			const path = page.locator("#" + id);
+			const fullPath = await path.textContent();
+			expect(fullPath).toBeTruthy();
+			await expect(path).toHaveAttribute("title", fullPath);
+			await path.locator("..").locator(".copy-path").click();
+			await expect.poll(() => page.evaluate(() => window.electronAPI.clipboard.readText())).toBe(fullPath);
+		}
 
 		// Default yt-dlp channel box should be visible for bundled source
 		await expect(page.locator("#depYtdlpChannelBox")).toBeVisible();
@@ -98,6 +110,45 @@ test.describe("Preferences Page Tests", () => {
 		await expect(maxDownloadsBox).not.toHaveClass(/item-hidden/);
 	});
 
+	test("inline clear button works with pointer and keyboard", async () => {
+		const search = page.locator("#settingsSearch");
+		const clear = page.locator("#settingsSearchReset");
+		await expect(clear).toBeHidden();
+		await search.fill("proxy");
+		await expect(clear).toHaveAccessibleName("Clear search");
+		await expect(clear).toHaveCSS("cursor", "pointer");
+		await clear.click();
+		await expect(search).toHaveValue("");
+		await expect(search).toBeFocused();
+		await expect(clear).toBeHidden();
+		await search.fill("missing-setting");
+		await search.press("Tab");
+		await expect(clear).toBeFocused();
+		await clear.press("Enter");
+		await expect(page.locator("#settingsEmpty")).toBeHidden();
+		await expect(search).toBeFocused();
+	});
+
+	test("empty search results clear back to the selected settings tab", async () => {
+		await page.click('[data-tab="media"]');
+		const search = page.locator("#settingsSearch");
+		const empty = page.locator("#settingsEmpty");
+		await expect(empty).toBeHidden();
+		const query = "Missing<Setting>$&";
+		await search.fill(query);
+		await expect(empty).toBeVisible();
+		await expect(empty).toContainText(query);
+		await search.fill("proxy");
+		await expect(empty).toBeHidden();
+		await search.fill(query);
+		await page.click("#clearSettingsSearch");
+		await expect(empty).toBeHidden();
+		await expect(search).toHaveValue("");
+		await expect(search).toBeFocused();
+		await expect(page.locator("#mediaTab")).toBeVisible();
+		await expect(page.locator("#generalTab")).toBeHidden();
+	});
+
 	test("general settings update localStorage", async () => {
 		await page.selectOption("#selectLanguage", "es-ES");
 		const savedLocale = await page.evaluate(() => localStorage.getItem("locale"));
@@ -125,8 +176,8 @@ test.describe("Preferences Page Tests", () => {
 		expect(savedTray).toBe("true");
 
 		await page.evaluate(() => {
-			const cb = document.getElementById("autoUpdateDisabled");
-			cb.checked = true;
+			const cb = document.getElementById("autoUpdateEnabled");
+			cb.checked = false;
 			cb.dispatchEvent(new Event("change", { bubbles: true }));
 		});
 		const savedAutoUpdate = await page.evaluate(() => localStorage.getItem("autoUpdate"));
@@ -170,6 +221,37 @@ test.describe("Preferences Page Tests", () => {
 		});
 		const showMore = await page.evaluate(() => localStorage.getItem("showMoreFormats"));
 		expect(showMore).toBe("true");
+	});
+
+	test("template presets update only the indicated field", async () => {
+		await page.click('[data-tab="advanced"]');
+		const target = page.locator("#templateTarget");
+		const reset = page.locator("#resetAudioFilenameTemplate");
+		await expect(page.locator('[data-translate="presetDefault"]')).toHaveText("Title");
+		await expect(target).toHaveText("Audio filename template");
+		await expect(reset).toBeDisabled();
+		await page.click('[data-translate="presetUploader"]');
+		await expect(page.locator("#filenameTemplateAudio")).toHaveValue("%(uploader)s - %(title)s.%(ext)s");
+		await expect(page.locator("#filenameTemplateVideo")).toHaveValue("%(title)s.%(ext)s");
+		await reset.click();
+		await expect(reset).toBeDisabled();
+		await expect(page.locator("#filenameTemplateAudio")).toHaveValue("%(title)s.%(ext)s");
+
+		await page.fill("#settingsSearch", "video filename");
+		await expect(target).toHaveText("Video filename template");
+		await page.click('[data-translate="presetId"]');
+		await expect(page.locator("#filenameTemplateVideo")).toHaveValue("%(title)s [%(id)s].%(ext)s");
+		await page.fill("#settingsSearch", "");
+	});
+
+	test("updates use positive switch semantics and display the installed version", async () => {
+		await expect(page.locator("#installedVersion")).not.toBeEmpty();
+		const updates = page.locator("#autoUpdateEnabled");
+		await expect(updates).toBeChecked();
+		await updates.evaluate(input => input.click());
+		expect(await page.evaluate(() => localStorage.getItem("autoUpdate"))).toBe("false");
+		await updates.evaluate(input => input.click());
+		expect(await page.evaluate(() => localStorage.getItem("autoUpdate"))).toBe("true");
 	});
 
 	test("output templates inputs update localStorage and reset buttons restore defaults", async () => {
@@ -220,18 +302,24 @@ test.describe("Preferences Page Tests", () => {
 		// Select browser cookies
 		await page.selectOption("#cookieSource", "browser");
 		await expect(page.locator("#browserSelectBox")).toBeVisible();
+		const hint = page.locator("#windowsCookieHint");
+		await expect(hint).toBeVisible({visible: os.platform() === "win32"});
+		await page.selectOption("#browser", "edge");
+		await expect(hint).toBeVisible({visible: os.platform() === "win32"});
 		await expect(page.locator("#netscapeCookiesBox")).toBeHidden();
 		let savedSource = await page.evaluate(() => localStorage.getItem("cookieSource"));
 		expect(savedSource).toBe("browser");
 
 		// Select browser name
 		await page.selectOption("#browser", "firefox");
+		await expect(hint).toBeHidden();
 		let savedBrowser = await page.evaluate(() => localStorage.getItem("browser"));
 		expect(savedBrowser).toBe("firefox");
 
 		// Select file cookies
 		await page.selectOption("#cookieSource", "file");
 		await expect(page.locator("#browserSelectBox")).toBeHidden();
+		await expect(hint).toBeHidden();
 		await expect(page.locator("#netscapeCookiesBox")).toBeVisible();
 		savedSource = await page.evaluate(() => localStorage.getItem("cookieSource"));
 		expect(savedSource).toBe("file");
@@ -310,16 +398,100 @@ test.describe("Preferences Page Tests", () => {
 
 		await page.click("#selectLocationPref");
 
-		await page.waitForFunction((expected) => {
-			const el = document.getElementById("homePathDisplay") || document.getElementById("path");
-			return el && el.textContent === expected;
-		}, testPath);
+		const homePath = page.locator("#homePathDisplay");
+		await expect(homePath).toHaveText(basename(testPath));
+		await expect(homePath).toHaveAttribute("title", testPath);
 
 		const savedPath = await page.evaluate(() => localStorage.getItem("downloadPath"));
 		expect(savedPath).toBe(testPath);
 	});
 
-	test("add cookie block button creates cookie cards and updates domain badges and localStorage", async () => {
+	test("cookie notices follow the source and confirmed deletion clears encrypted storage", async () => {
+		await page.click('button[data-tab="advanced"]');
+		const source = page.locator("#cookieSource");
+		for (const value of ["none", "builtin", "browser", "file"]) {
+			await source.selectOption(value);
+			await expect(page.locator("#cookieSourceInfo [data-source]:visible")).toHaveAttribute("data-source", value);
+		}
+		await expect(page.locator("#cookieWarning")).toContainText("encrypted");
+		await expect(page.locator("#cookieWarning [data-translate='cookieSensitive']")).toBeVisible();
+		await expect(page.locator("#cookieWarning")).toContainText("access your accounts without a password");
+		const input = page.locator(".cookie-block-textarea").first();
+		const remove = page.locator("#deleteImportedCookies");
+		const dir = await electronApp.evaluate(({ app }) => app.getPath("userData"));
+		const stored = async () => [
+			...await page.evaluate(() => [localStorage.getItem("netscapeCookies"), localStorage.getItem("netscapeCookieBlocks")]),
+			fs.existsSync(join(dir, "imported-cookies.enc")),
+		];
+		await input.fill("example.com\tFALSE\t/\tTRUE\t0\ttest\tdemo");
+		await expect.poll(async () => (await stored())[2]).toBe(true);
+		const before = await stored();
+		expect(before).toEqual([null, null, true]);
+		expect(fs.readFileSync(join(dir, "imported-cookies.enc")).includes("example.com")).toBe(false);
+		expect(fs.existsSync(join(dir, "cookies.txt"))).toBe(false);
+		await page.evaluate(() => { window.confirm = () => false; });
+		await remove.click();
+		expect(await stored()).toEqual(before);
+		await page.evaluate(() => { window.confirm = () => true; });
+		const controls = page.locator("#netscapeCookiesBox textarea, #netscapeCookiesBox button");
+		const deleteAndCheckLock = async () => {
+			expect(await controls.evaluateAll(elements => {
+				document.getElementById("deleteImportedCookies").click();
+				return elements.every(element => element.disabled);
+			})).toBe(true);
+		};
+		// A directory at the legacy file path makes removal fail even on Windows.
+		const legacy = join(dir, "cookies.txt");
+		fs.mkdirSync(legacy);
+		try {
+			await deleteAndCheckLock();
+			await expect(remove).toBeEnabled();
+			expect(await controls.evaluateAll(elements => elements.every(element => !element.disabled))).toBe(true);
+			await expect(input).toHaveValue(/example\.com/);
+		} finally {
+			fs.rmdirSync(legacy);
+		}
+		await input.fill("edited");
+		await deleteAndCheckLock();
+		await expect(input).toHaveValue("");
+		await expect(input).toBeEnabled();
+		await expect(page.locator("#addCookieBlockBtn")).toBeEnabled();
+		await expect(page.locator(".cookie-block-card button")).toBeEnabled();
+		await expect(remove).toBeHidden();
+		expect(await stored()).toEqual([null, null, false]);
+		await source.selectOption("none");
+		await source.selectOption("file");
+		await expect(input).toHaveValue("");
+		expect((await stored())[2]).toBe(false);
+	});
+
+	test("cookie edits are debounced and flush when leaving preferences or hiding the page", async () => {
+		await page.click('button[data-tab="advanced"]');
+		await page.selectOption("#cookieSource", "file");
+		const input = page.locator(".cookie-block-textarea").first();
+		await expect(input).toBeVisible();
+		const snapshots = await input.evaluate(async textarea => {
+			const { readImports } = await import("../src/browser.js");
+			const edit = value => {
+				textarea.value = value;
+				textarea.dispatchEvent(new Event("input"));
+			};
+			edit("first");
+			edit("second");
+			const beforeFlush = await readImports();
+			document.dispatchEvent(new Event("visibilitychange"));
+			const afterVisibility = await readImports();
+			edit("third");
+			window.dispatchEvent(new Event("pagehide"));
+			const afterPageHide = await readImports();
+			edit("last");
+			await window.switchView("view-home");
+			return [beforeFlush, afterVisibility, afterPageHide, await readImports()];
+		});
+		expect(snapshots).toEqual([[], ["second"], ["third"], ["last"]]);
+	});
+
+	test("add cookie block button creates cookie cards and updates domain badges and encrypted storage", async () => {
 		await page.click('button[data-tab="advanced"]');
 		await page.selectOption("#cookieSource", "file");
 		await expect(page.locator("#netscapeCookiesBox")).toBeVisible();
@@ -341,11 +513,34 @@ test.describe("Preferences Page Tests", () => {
 		const badgeText = await cards.nth(0).locator(".cookie-domain-badge").textContent();
 		expect(badgeText).toContain("youtube.com");
 
-		const savedCookies = await page.evaluate(() => localStorage.getItem("netscapeCookies"));
-		expect(savedCookies).toContain("VISITOR_INFO1_LIVE");
+		await expect.poll(() => page.evaluate(async () => (await import("../src/browser.js")).readImports()))
+			.toEqual([sampleCookie, ""]);
 
 		// Remove the second block
 		await cards.nth(1).locator("button").click();
 		await expect(cards).toHaveCount(1);
 	});
+});
+
+test("hardware acceleration defaults on and changes only after restarting", async () => {
+	let userDataDir;
+	for (const [index, enabled] of [true, false, true].entries()) {
+		const { app, page } = await launchApp({}, undefined, null, { userDataDir, testAcceleration: true });
+		try {
+			userDataDir ??= await app.evaluate(({ app }) => app.getPath("userData"));
+			const isAccelerated = () => app.evaluate(({ app }) => app.isHardwareAccelerationEnabled());
+			expect(await isAccelerated()).toBe(enabled);
+			await page.click("#preferenceWin");
+			const toggle = page.locator("#hardwareAcceleration");
+			await expect(toggle).toBeEnabled();
+			await expect(toggle).toBeChecked({ checked: enabled });
+			if (index === 2) break;
+			await toggle.click();
+			await expect(toggle).toBeEnabled();
+			await expect(toggle).toBeChecked({ checked: !enabled });
+			expect(await isAccelerated()).toBe(enabled);
+		} finally {
+			await app.close();
+		}
+	}
 });

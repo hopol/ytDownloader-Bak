@@ -2,6 +2,12 @@
  * Utility functions for YTDownloader renderer process
  */
 
+export function notifyDownload(body, icon, onClick) {
+	if (window.electronAPI.isTest) return;
+	const notification = new Notification("ytDownloader", { body, icon });
+	notification.onclick = onClick;
+}
+
 /**
  * Shorthand helper for document.getElementById
  * @param {string} id
@@ -13,7 +19,7 @@ export function getId(id) {
 
 export async function getYtDlpVersion(executablePath) {
 	try {
-		const child = window.electronAPI.spawn(executablePath, ["--version"], {
+		const child = window.electronAPI.spawn(executablePath, ["--ignore-config", "--version"], {
 			timeout: 3500,
 			killSignal: "SIGKILL",
 			stdio: ["ignore", "pipe", "ignore"],

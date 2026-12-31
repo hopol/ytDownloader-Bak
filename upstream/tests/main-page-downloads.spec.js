@@ -1,6 +1,6 @@
 const { test, expect } = require("@playwright/test");
 const { chmod, mkdir, writeFile } = require("node:fs/promises");
-const { dirname, join } = require("node:path");
+const { basename, dirname, join } = require("node:path");
 const {
 	launchApp,
 	getExecutedCommands,
@@ -35,6 +35,177 @@ test.describe("Main Page Download Tests", () => {
 		if (electronApp) {
 			await electronApp.close();
 		}
+	});
+
+	test("download preview updates sizes, modes and embedded audio", async () => {
+		const downloadDir = await page.evaluate(() => window.app.state.downloadDir);
+		const homePath = page.locator("#homePathDisplay");
+		await expect(homePath).toBeVisible();
+		await expect(homePath).toHaveText(basename(downloadDir));
+		await expect(homePath).toHaveAttribute("title", downloadDir);
+		await page.route("https://i.ytimg.com/**", route => route.fulfill({
+			contentType: "image/png", path: "assets/images/thumb.png",
+		}));
+		await page.evaluate(() => window.app.getInfo("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
+		await waitForInfoPanel(page);
+		await expect(page.locator("#previewImage")).toBeVisible();
+		await page.locator("#editMediaTitle").click();
+		await page.locator("#titleName").fill("Edited title");
+		await page.locator("#titleName").press("Enter");
+		await expect(page.locator("#editMediaTitle")).toHaveText("Edited title");
+		expect(await page.evaluate(() => window.app.state.videoInfo.title)).toBe("Edited title");
+		await page.locator("#editMediaTitle").click();
+		await page.locator("#titleName").fill("Unsaved");
+		await page.locator("#cancelTitle").click();
+		await expect(page.locator("#editMediaTitle")).toHaveText("Edited title");
+		await page.locator("#editMediaTitle").click();
+		await page.locator("#titleName").fill("  ");
+		await expect(page.locator("#applyTitle")).toBeDisabled();
+		await page.locator("#titleName").fill("First line\nSecond line");
+		await page.locator("#applyTitle").click();
+		await expect(page.locator("#editMediaTitle")).toHaveText("First line Second line");
+		await expect(page.locator("#downloadDestination span")).toHaveText(downloadDir);
+		await expect(page.locator("#previewMeta")).toContainText("Test Channel Name");
+		await expect(page.locator("#downloadEstimate")).toContainText("53 MB");
+		await page.locator("#videoFormatSelectContainer .ss-main").click();
+		await page.locator(".ss-option").filter({hasText: "720p"}).first().click();
+		await expect(page.locator("#audioForVideo")).toBeHidden();
+		await expect(page.locator("#downloadEstimate")).toContainText("25 MB");
+		const videoTab = page.locator("#videoToggle");
+		const audioTab = page.locator("#audioToggle");
+		const selectedBackground = await videoTab.evaluate(tab => getComputedStyle(tab).backgroundColor);
+		const idleBackground = await audioTab.evaluate(tab => getComputedStyle(tab).backgroundColor);
+		expect(selectedBackground).not.toBe(idleBackground);
+		await audioTab.click();
+		await expect(audioTab).toHaveCSS("background-color", selectedBackground);
+		await expect(videoTab).toHaveCSS("background-color", idleBackground);
+		await videoTab.click();
+		await expect(videoTab).toHaveCSS("background-color", selectedBackground);
+		await expect(audioTab).toHaveCSS("background-color", idleBackground);
+		await audioTab.click();
+		await expect(page.locator("#audioDownload")).toBeVisible();
+		await expect(page.locator("#videoDownload")).toBeHidden();
+		await expect(page.locator("#downloadEstimate")).toContainText("3 MB");
+		await page.locator("#advancedAudioToggle").click();
+		await expect(page.locator("#advancedAudioToggle")).toHaveAttribute("aria-expanded", "true");
+	});
+
+	test("More options opens and closes after changing video format", async () => {
+		await page.evaluate(() => window.app.getInfo(window.__mockMetadata.url));
+		await waitForInfoPanel(page);
+		await page.locator("#videoFormatSelectContainer .ss-main").click();
+		await page.locator(".ss-option").filter({ hasText: "720p" }).first().click();
+		const toggle = page.locator("#advancedVideoToggle");
+		await toggle.click();
+		await expect(toggle).toHaveAttribute("aria-expanded", "true");
+		await expect(page.locator("#advanced")).toBeVisible();
+		await toggle.click();
+		await expect(toggle).toHaveAttribute("aria-expanded", "false");
+		await expect(page.locator("#advanced")).toBeHidden();
+	});
+
+	test("More options tracks overrides and restores defaults", async () => {
+		await page.evaluate(() => {
+			window.__mockMetadata.duration = 245;
+			window.__mockMetadata.subtitles = {
+				en: [{ ext: "vtt", name: "English - en" }],
+				es: [{ ext: "vtt", name: "Spanish" }],
+			};
+			return window.app.getInfo(window.__mockMetadata.url);
+		});
+		await waitForInfoPanel(page);
+		const toggle = page.locator("#advancedVideoToggle");
+		const count = toggle.locator(".option-count");
+		await toggle.click();
+		await expect(page.locator("#selectedRangeDuration")).toHaveText("04:05");
+		// Read all three positions in the same frame while the panel expands.
+		const [startTime, slider, endTime] = await page.evaluate(() =>
+			["min-time", "min-slider", "max-time"].map(id => document.getElementById(id).getBoundingClientRect().toJSON())
+		);
+		expect(startTime.x + startTime.width).toBeLessThan(slider.x);
+		expect(endTime.x).toBeGreaterThan(slider.x + slider.width);
+		expect(endTime.y).toBe(startTime.y);
+		await expect(page.locator("#subLanguageSelect option[value=en]")).toHaveText("English");
+		await expect(page.locator("#subChecked")).not.toBeChecked();
+		await expect(page.locator("#downloadSubtitlesBtn")).toBeEnabled();
+		await expect(page.locator("#customArgsInputHome")).toBeHidden();
+		await expect(page.locator("#resetHomeOptions")).toBeHidden();
+
+		await page.locator("#min-time").fill("00:15");
+		await page.locator("#min-time").press("Tab");
+		await expect(page.locator("#selectedRangeDuration")).toHaveText("03:50");
+		await expect(count).toHaveText("1");
+		await page.locator("#resetHomeRange").click();
+		await expect(page.locator("#selectedRangeDuration")).toHaveText("04:05");
+		await expect(count).toBeHidden();
+
+		await page.locator("#subLanguageSelect").selectOption("es");
+		await page.locator("#subFormatSelect").selectOption("vtt");
+		await page.locator("#subChecked").check();
+		await page.locator("#compatibleModeChecked").check();
+		await page.locator("#quitChecked").check();
+		await page.locator("#homeCustomOptions summary").click();
+		await page.locator("#customArgsInputHome").fill("--no-mtime");
+		await expect(page.locator("#homeArgsConfigured")).toBeVisible();
+		await toggle.click();
+		await expect(count).toHaveText("4");
+		await toggle.click();
+		await page.locator("#resetHomeOptions").click();
+		await expect(page.locator("#homeOutputFormatSelect")).toBeEnabled();
+		await expect(page.locator("#homeOutputFormatSelect")).toHaveValue("auto");
+		await expect(page.locator("#subLanguageSelect")).toHaveValue("en");
+		await expect(page.locator("#subFormatSelect")).toHaveValue("srt");
+		await expect(page.locator("#customArgsInputHome")).toBeHidden();
+		await expect(page.locator("#customArgsInputHome")).toHaveValue("");
+		await expect(count).toBeHidden();
+	});
+
+	test("preview handles unknown audio size and a replacement link", async () => {
+		await page.evaluate(async () => {
+			window.__mockMetadata.title = "HDR Without Limits | Brilliant 8K Dolby Vision 60fps (4K/8K TV)";
+			window.__mockMetadata.thumbnail = "";
+			window.__mockMetadata.formats.find(f => f.format_id === "140").filesize = null;
+			await window.app.getInfo("https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+		});
+		await waitForInfoPanel(page);
+		await expect(page.locator("#previewImage")).toBeHidden();
+		await expect(page.locator("#downloadEstimate")).toContainText("Video ≈ 50 MB · Audio —");
+		await page.locator("#audioFormatSelectContainer .ss-main").click();
+		await page.locator(".ss-option").filter({hasText: "No Audio"}).first().click();
+		await expect(page.locator("#videoToggle")).toHaveText("Video");
+		await expect(page.locator("#downloadEstimate")).toContainText("50 MB");
+		await page.evaluate(async () => {
+			window.__mockMetadata.title = "Another title";
+			await window.app.getInfo("https://www.youtube.com/watch?v=abcdefghijk");
+		});
+		await expect(page.locator("#editMediaTitle")).toHaveText("Another title");
+		await page.locator("#closeHidden").click();
+		await expect(page.locator("#singleModeSection #pasteUrl")).toBeVisible();
+	});
+
+	test("toolbar switch and link drops follow the active download mode", async () => {
+		const auto = page.locator("#autoDownloadToggleBtn");
+		await auto.click();
+		await expect(auto).toBeChecked();
+		await expect(page.locator("#quickPresetBar")).toBeVisible();
+		await auto.click();
+		await expect(auto).not.toBeChecked();
+		const drop = text => page.evaluate(value => {
+			const dataTransfer = new DataTransfer();
+			dataTransfer.setData("text/uri-list", value);
+			const home = document.getElementById("view-home");
+			for (const type of ["dragover", "drop"]) {
+				home.dispatchEvent(new DragEvent(type, {dataTransfer, cancelable: true}));
+			}
+		}, text);
+		const url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+		await drop(url);
+		await expect(page.locator("#hidden")).toBeVisible();
+		await drop(url + "\nhttps://example.org/video");
+		await expect(page.locator("#batchUrlsInput")).toHaveValue(url + "\nhttps://example.org/video");
+		await drop(url);
+		await expect(page.locator("#batchUrlsInput")).toHaveValue(url + "\nhttps://example.org/video\n" + url);
+		await expect(page.locator("#view-home")).not.toHaveClass(/drag-over/);
 	});
 
 	test("paste button is disabled during link fetching and re-enabled after completion", async () => {
@@ -99,6 +270,129 @@ test.describe("Main Page Download Tests", () => {
 		expect(downloadCmd.join(" ")).toContain("dQw4w9WgXcQ");
 	});
 
+	test("an explicit custom thumbnail override follows the generated default", async () => {
+		await page.evaluate(() => window.electronAPI.clipboard.writeText("https://vimeo.com/123456"));
+		await page.click("#pasteUrl");
+		await waitForInfoPanel(page);
+		await clearExecutedCommands(page);
+		await page.evaluate(() => localStorage.setItem("customYtDlpArgs", "--no-embed-thumbnail"));
+		await triggerClick(page, "videoDownload");
+		const [command] = await getExecutedCommands(page);
+		expect(command).toContain("--no-embed-thumbnail");
+		expect(command.indexOf("--no-embed-thumbnail")).toBeGreaterThan(command.lastIndexOf("--embed-thumbnail"));
+	});
+
+	test("a thumbnail failure retries the same media once without artwork", async () => {
+		await page.evaluate(() => {
+			window.electronAPI.clipboard.writeText("https://vimeo.com/123456");
+		});
+		await page.click("#pasteUrl");
+		await waitForInfoPanel(page);
+		await clearExecutedCommands(page);
+		await page.evaluate(file => {
+			localStorage.setItem("customYtDlpArgs", "--replace-in-metadata album '^.*$' '--no-embed-thumbnail'");
+			window.__mockDownloadStderr = "YT_ART EmbedThumbnail started NA " +
+				JSON.stringify([file, "vid", "Youtube"]) + "\nERROR: Postprocessing: Conversion failed!\n";
+			window.__mockExitCode = args => {
+				window.__mockDownloadStderr = "YT_ART MoveFiles finished NA " + JSON.stringify([file, "vid", "Youtube"]) + "\n";
+				return args.includes("--embed-thumbnail") ? 1 : 0;
+			};
+		}, __filename);
+		await triggerClick(page, "videoDownload");
+		await expect.poll(async () => (await getExecutedCommands(page)).filter(cmd => cmd.includes("-f")).length).toBe(2);
+		const [first, retry] = (await getExecutedCommands(page)).filter(cmd => cmd.includes("-f"));
+		expect(first).toContain("--embed-thumbnail");
+		expect(retry).not.toContain("--embed-thumbnail");
+		expect(retry.slice(retry.indexOf("album"), retry.indexOf("album") + 3)).toEqual(["album", "^.*$", "--no-embed-thumbnail"]);
+		expect(retry.filter(arg => arg === "--no-embed-thumbnail")).toHaveLength(2);
+		expect(retry).toEqual(expect.arrayContaining(["--no-embed-thumbnail", "--no-overwrites"]));
+		expect(retry.at(-1)).toBe(first.at(-1));
+		expect(retry[retry.indexOf("-f") + 1]).toBe(first[first.indexOf("-f") + 1]);
+	});
+
+	test("a blocked artwork retry cannot fall through to an unfiltered live URL", async () => {
+		await page.evaluate(() => window.electronAPI.clipboard.writeText("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
+		await page.click("#pasteUrl");
+		await waitForInfoPanel(page);
+		await clearExecutedCommands(page);
+		const info = test.info().outputPath("cached.info.json");
+		await writeFile(info, JSON.stringify({ id: "vid", extractor_key: "Youtube" }));
+		await page.evaluate(({ file, info }) => {
+			window.app.state.videoInfo.infoJsonPath = info;
+			window.app.state.videoInfo.infoJsonFetchedAt = Date.now();
+			window.__mockYtDlp.canUseBreakMatchFilters = async () => false;
+			window.__mockDownloadStderr = "YT_ART EmbedThumbnail started NA " +
+				JSON.stringify([file, "vid", "Youtube"]) + "\nERROR: Postprocessing: Conversion failed!\n";
+			window.__mockExitCode = 1;
+		}, { file: __filename, info });
+		await triggerClick(page, "videoDownload");
+		await expect(page.locator("#list .status-error")).toBeVisible();
+		const commands = await getExecutedCommands(page);
+		expect(commands).toHaveLength(1);
+		expect(commands[0]).toContain("--load-info-json");
+	});
+
+	for (const outcome of ["skipped", "wrong media"]) {
+		test("standard artwork recovery rejects " + outcome + " on exit zero", async () => {
+			await page.evaluate(() => window.electronAPI.clipboard.writeText("https://vimeo.com/123456"));
+			await page.click("#pasteUrl");
+			await waitForInfoPanel(page);
+			await clearExecutedCommands(page);
+			await page.evaluate(({ file, outcome }) => {
+				window.__mockDownloadStderr = "YT_ART EmbedThumbnail started NA " +
+					JSON.stringify([file, "vid", "Vimeo"]) + "\nERROR: Postprocessing: Conversion failed!\n";
+				window.__mockExitCode = () => {
+					window.__mockDownloadStderr = outcome === "skipped" ? "" :
+						"YT_ART MoveFiles finished NA " + JSON.stringify([file, "other", "Vimeo"]) + "\n";
+					window.__mockExitCode = 0;
+					return 1;
+				};
+			}, { file: __filename, outcome });
+			await triggerClick(page, "videoDownload");
+			await expect(page.locator("#list .status-error")).toBeVisible();
+			expect(await getExecutedCommands(page)).toHaveLength(2);
+		});
+	}
+
+	test("resuming an artwork retry keeps the container and ignores custom embedding", async () => {
+		await page.evaluate(() => window.electronAPI.clipboard.writeText("https://vimeo.com/123456"));
+		await page.click("#pasteUrl");
+		await waitForInfoPanel(page);
+		await clearExecutedCommands(page);
+		const file = test.info().outputPath("paused.mkv");
+		await writeFile(file, "media");
+		await page.evaluate(file => {
+			localStorage.setItem("customYtDlpArgs", "--embed-thumbnail --write-thumbnail --force-overwrites --no-warnings");
+			window.__mockDownloadStderr = "YT_ART EmbedThumbnail started NA " +
+				JSON.stringify([file, "vid", "Vimeo"]) + "\nERROR: Postprocessing: Conversion failed!\n";
+			window.__mockExitCode = () => {
+				window.__mockStayInProgress = true;
+				window.__mockDownloadStderr = "YT_ART MoveFiles finished NA " + JSON.stringify([file, "vid", "Vimeo"]) + "\n";
+				window.__mockExitCode = 0;
+				return 1;
+			};
+		}, file);
+		await triggerClick(page, "videoDownload");
+		await expect.poll(async () => (await getExecutedCommands(page)).length).toBe(2);
+		const pause = page.locator("#list .item .itemPause").first();
+		await expect(page.locator("#downloadCount")).toHaveText("1");
+		await pause.click();
+		await expect(page.locator("#downloadCount")).toBeEmpty();
+		await expect(pause).toHaveAttribute("title", /Resume/i);
+		await page.evaluate(() => { window.__mockStayInProgress = false; });
+		await pause.click();
+		await expect(page.locator("#list .item .itemActions").first()).toBeVisible();
+		const commands = await getExecutedCommands(page);
+		expect(commands).toHaveLength(3);
+		expect(commands[0].filter(arg => arg === "--embed-thumbnail")).toHaveLength(2);
+		for (const command of commands.slice(1)) {
+			expect(command.indexOf("--no-embed-thumbnail")).toBeGreaterThan(command.lastIndexOf("--embed-thumbnail"));
+			expect(command.indexOf("--no-overwrites")).toBeGreaterThan(command.lastIndexOf("--force-overwrites"));
+			expect(command).toEqual(expect.arrayContaining(["--no-embed-thumbnail", "--no-overwrites", "--write-thumbnail", "--no-warnings"]));
+			expect(command[command.indexOf("--merge-output-format") + 1]).toBe("mkv");
+		}
+	});
+
 	test("download thumbnail preserves URL characters in its src attribute", async () => {
 		const thumbnailUrl = 'https://thumbnail.example.test/cover"art.png?width=320&height=180';
 		await page.route("https://thumbnail.example.test/**", (route) => route.fulfill({
@@ -128,8 +422,26 @@ test.describe("Main Page Download Tests", () => {
 		await triggerClick(page, "videoDownload");
 
 		const thumbnail = page.locator(".itemIconBox.loaded .itemIcon");
-		await expect(thumbnail).toHaveAttribute("src", "../assets/images/thumb.png");
+		await expect(thumbnail).toHaveAttribute("src", "../assets/images/download-placeholder.svg#video");
+		await expect(thumbnail).toHaveJSProperty("naturalWidth", 156);
 		await expect(page.locator(".itemIconBox .openThumbBtn")).toHaveCount(0);
+	});
+
+	test("download thumbnail matches the media type for missing and broken artwork", async () => {
+		await page.route("https://thumbnail.example.test/**", route => route.abort());
+		await page.evaluate(() => {
+			window.app._createDownloadUI("audioRow", {
+				title: "Audio", type: "audio", thumbnail: "https://thumbnail.example.test/broken.png",
+			}, true);
+			window.app._createDownloadUI("subtitlesRow", { title: "Captions", type: "subtitles" }, true);
+		});
+		for (const type of ["audio", "subtitles"]) {
+			const row = page.locator(`#${type}Row`);
+			const thumbnail = row.locator(".itemIconBox.loaded .itemIcon");
+			await expect(thumbnail).toHaveAttribute("src", "../assets/images/download-placeholder.svg#" + type);
+			await expect(thumbnail).toHaveJSProperty("naturalWidth", 156);
+			await expect(row.locator(".openThumbBtn")).toHaveCount(0);
+		}
 	});
 
 	test("audio download produces correct yt-dlp command", async () => {
@@ -191,6 +503,9 @@ test.describe("Main Page Download Tests", () => {
 		// Switch to Audio tab
 		await page.evaluate(() => document.getElementById("audioToggle").click());
 
+		await expect(page.getByRole("region", {name: "Extract Audio from Video"})).toBeVisible();
+		await expect(page.locator("#extractQualitySelect")).toHaveAccessibleName("Quality");
+
 		// Select extract format mp3
 		await page.evaluate(() => {
 			const sel = document.getElementById("extractSelection");
@@ -203,7 +518,7 @@ test.describe("Main Page Download Tests", () => {
 		await clearExecutedCommands(page);
 
 		// Trigger Extract
-		await triggerClick(page, "extractBtn");
+		await page.getByRole("button", {name: "Extract", exact: true}).click();
 
 		await page.waitForFunction(() => {
 			const cmds = window.__executedCommands || [];
@@ -312,6 +627,45 @@ test.describe("Main Page Download Tests", () => {
 		expect(downloadCmd).toContain("mkv");
 		expect(downloadCmd).toContain("--merge-output-format");
 	});
+
+	for (const event of ["close", "error"]) {
+		test(`artwork recovery still falls back to the live URL on info JSON ${event}`, async () => {
+			const url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+			await page.evaluate(url => window.electronAPI.clipboard.writeText(url), url);
+			await page.click("#pasteUrl");
+			await waitForInfoPanel(page);
+			await clearExecutedCommands(page);
+			const file = test.info().outputPath("video.mkv");
+			await writeFile(file, "media");
+			await page.evaluate(({ file, event }) => {
+				localStorage.setItem("customYtDlpArgs", "--embed-thumbnail --write-thumbnail --yes-overwrites");
+				window.__mockDownloadStderr = "YT_ART EmbedThumbnail started NA " +
+					JSON.stringify([file, "vid", "Youtube"]) + "\nERROR: Postprocessing: Conversion failed!\n";
+				window.__mockExitCode = args => {
+					if (args.includes("--no-embed-thumbnail")) return 0;
+					window.__mockFailOnLoadInfoJson = event;
+					window.__mockDownloadStderr = "YT_ART MoveFiles finished NA " + JSON.stringify([file, "vid", "Youtube"]) + "\n";
+					return 1;
+				};
+			}, { file, event });
+			await triggerClick(page, "videoDownload");
+			await expect.poll(async () => (await getExecutedCommands(page)).length).toBe(3);
+			await expect(page.locator("#list .item .itemActions").first()).toBeVisible();
+			const [first, retry, live] = await getExecutedCommands(page);
+			expect(first).toContain("--embed-thumbnail");
+			expect(retry).toEqual(expect.arrayContaining(["--load-info-json", "--no-embed-thumbnail", "--no-overwrites"]));
+			expect(live).toEqual(expect.arrayContaining([url, "--no-embed-thumbnail"]));
+			for (const command of [retry, live]) {
+				expect(command[command.indexOf("--break-match-filters") + 1]).toBe("id=vid & extractor_key=Youtube");
+				expect(command[command.indexOf("--merge-output-format") + 1]).toBe("mkv");
+				expect(command).toContain("--write-thumbnail");
+				expect(command).toContain("--no-overwrites");
+				expect(command.indexOf("--no-overwrites")).toBeGreaterThan(command.lastIndexOf("--yes-overwrites"));
+			}
+			expect(live).not.toContain("--load-info-json");
+			expect(live.indexOf("--no-embed-thumbnail")).toBeGreaterThan(live.lastIndexOf("--embed-thumbnail"));
+		});
+	}
 
 	test("download automatically retries with live URL if --load-info-json fails", async () => {
 		const testUrl = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
@@ -433,6 +787,7 @@ test.describe("Main Page Download Tests", () => {
 		// Clipboard should contain the command
 		const copiedClipboardText = await page.evaluate(() => window.electronAPI.clipboard.readText());
 		expect(copiedClipboardText).toMatch(/yt-dlp|mock-ytdlp/);
+		expect(copiedClipboardText).toContain("--ignore-config");
 		expect(copiedClipboardText).toContain("-f");
 		expect(copiedClipboardText).toContain("dQw4w9WgXcQ");
 
@@ -1288,7 +1643,8 @@ test.describe("Main Page Download Tests", () => {
 
 	test("yt-dlp startup update uses the command for the resolved installation", async ({}, testInfo) => {
 		await page.evaluate(() => localStorage.setItem("ytdlpChannel", "stable"));
-		expect((await startMockYtDlpUpdate(page)).slice(1)).toEqual(["--update-to", "stable"]);
+		const updateArgs = await startMockYtDlpUpdate(page);
+		expect(updateArgs.slice(1)).toEqual(["--ignore-config", "--update-to", "stable"]);
 		await page.evaluate(() => window.__mockUpdateController.emitClose(0));
 
 		const externalPath = testInfo.outputPath("custom tools", "yt-dlp");
@@ -1297,7 +1653,7 @@ test.describe("Main Page Download Tests", () => {
 		expect(await startMockYtDlpUpdate(page, {
 			executablePath: externalPath,
 			isManaged: false,
-		})).toEqual([externalPath, "--update"]);
+		})).toEqual([externalPath, "--ignore-config", "--update"]);
 		await page.evaluate(() => window.__mockUpdateController.emitClose(1));
 		await expect(page.locator("#popupBox")).toBeHidden();
 

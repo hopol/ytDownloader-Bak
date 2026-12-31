@@ -89,11 +89,29 @@ function createYTDlpWrapInstance(binaryPath) {
 		return instance;
 	};
 	return {
+		// Check for explicitly requested configs without downloading.
+		// Verbose output can include credentials. Never forward it to the renderer.
+		canUseBreakMatchFilters: async (args, cancellationSignal) => {
+			const { localOpts, realSignal, unsubscribe } = prepareYTDlpOptions({ shell: false }, cancellationSignal);
+			try {
+				const probe = getInstance().execPromise(["--ignore-config", "--verbose", "--help", ...args], localOpts, realSignal);
+				let diagnostics = "";
+				probe.ytDlpProcess?.stderr?.on("data", chunk => { diagnostics += chunk; });
+				await probe;
+				// The retry builder checks CLI options. Only detect external configs here.
+				return /^\[debug\] Command-line config: [^\r\n]+$/.test(diagnostics.trim());
+			} catch {
+				return false;
+			} finally {
+				unsubscribe?.();
+			}
+		},
 		exec: (args = [], options = {}, cancellationSignal) => {
 			const { localOpts, realSignal, unsubscribe } = prepareYTDlpOptions(options, cancellationSignal);
 			let proc;
 			try {
-				proc = getInstance().exec(args, localOpts, realSignal);
+				// yt-dlp otherwise treats the download destination (-P) as a config directory.
+				proc = getInstance().exec(["--ignore-config", ...args], localOpts, realSignal);
 			} catch (error) {
 				unsubscribe?.();
 				throw error;
@@ -172,7 +190,7 @@ function createYTDlpWrapInstance(binaryPath) {
 			const { localOpts, realSignal, unsubscribe } = prepareYTDlpOptions(options, cancellationSignal);
 			let promise;
 			try {
-				promise = getInstance().execPromise(args, localOpts, realSignal);
+				promise = getInstance().execPromise(["--ignore-config", ...args], localOpts, realSignal);
 			} catch (error) {
 				unsubscribe?.();
 				throw error;
@@ -204,10 +222,15 @@ const YTDlpWrapBridge = {
 		),
 };
 
-const spawnWrapper = (command, args = [], options = {}) => {
+function spawnTracked(command, args, options) {
 	const safeOpts = { ...options, cwd: getSafeCwd(options?.cwd) };
 	const child = spawn(command, args, safeOpts);
 	trackChild(child);
+	return child;
+}
+
+const spawnWrapper = (command, args = [], options = {}) => {
+	const child = spawnTracked(command, args, options);
 	const childWrapper = {
 		stdout: {
 			on: (event, cb) => {
@@ -257,6 +280,24 @@ const spawnWrapper = (command, args = [], options = {}) => {
 const envObj = { ...process.env };
 
 contextBridge.exposeInMainWorld("electronAPI", {
+	subscriptions: {
+		list: () => ipcRenderer.invoke("subscriptions:list"),
+		create: (input) => ipcRenderer.invoke("subscriptions:create", input),
+		update: (id, changes) => ipcRenderer.invoke("subscriptions:update", id, changes),
+		remove: (id) => ipcRenderer.invoke("subscriptions:remove", id),
+		check: (id) => ipcRenderer.invoke("subscriptions:check", id),
+		scan: (id) => ipcRenderer.invoke("subscriptions:scan", id),
+		discardScan: (id) => ipcRenderer.invoke("subscriptions:discardScan", id),
+		backfill: (id, videoIds) => ipcRenderer.invoke("subscriptions:backfill", id, videoIds),
+		exportBackup: () => ipcRenderer.invoke("subscriptions:export-backup"),
+		importBackup: () => ipcRenderer.invoke("subscriptions:import-backup"),
+		pickDirectory: (currentDirectory) => ipcRenderer.invoke("subscriptions:pick-directory", currentDirectory),
+		onChange: (listener) => {
+			const callback = () => listener();
+			ipcRenderer.on("subscriptions:change", callback);
+			return () => ipcRenderer.removeListener("subscriptions:change", callback);
+		},
+	},
 	ipcRenderer: {
 		send: (channel, ...args) => ipcRenderer.send(channel, ...args),
 		on: (channel, listener) => {
@@ -289,17 +330,8 @@ contextBridge.exposeInMainWorld("electronAPI", {
 		openPath: (p) => shell.openPath(p),
 	},
 	clipboard: {
-		readText: async () => {
-			if (isTest) return window.__testClipboardText || "";
-			return await ipcRenderer.invoke("clipboard-read-text");
-		},
-		writeText: async (text) => {
-			if (isTest) {
-				window.__testClipboardText = text;
-			} else {
-				await ipcRenderer.invoke("clipboard-write-text", text);
-			}
-		},
+		readText: () => ipcRenderer.invoke("clipboard-read-text"),
+		writeText: (text) => ipcRenderer.invoke("clipboard-write-text", text),
 	},
 	path: {
 		join: (...args) => path.join(...args),
@@ -379,6 +411,14 @@ contextBridge.exposeInMainWorld("electronAPI", {
 		},
 	},
 	existsSync: (p) => fs.existsSync(p),
+	isMissingSync: (p) => {
+		try {
+			fs.lstatSync(p);
+			return false;
+		} catch (error) {
+			return error.code === "ENOENT";
+		}
+	},
 	readFileSync: (p, options) => fs.readFileSync(p, options),
 	writeFileSync: (p, data, options) => fs.writeFileSync(p, data, options),
 	mkdirSync: (p, options) => fs.mkdirSync(p, options),
@@ -422,13 +462,17 @@ contextBridge.exposeInMainWorld("electronAPI", {
 	exec: (command, options, callback) => exec(command, options, callback),
 	execSync: (command, options) => execSync(command, { encoding: "utf-8", ...options }),
 	si: {
-		graphics: async () => ({ controllers: await require("systeminformation").gpu() }),
+		graphics: async () => {
+			const controllers = await ipcRenderer.invoke("get-gpu-controllers");
+			return { controllers: controllers ?? await require("./src/gpu-fallback.cjs")(spawnTracked) };
+		},
 	},
 	crypto: {
 		randomUUID: () => crypto.randomUUID(),
 		randomBytes: (size) => crypto.randomBytes(size),
 	},
 	YTDlpWrap: YTDlpWrapBridge,
+	...require("./src/thumbnail.cjs"),
 	getEnv: (key) => process.env[key],
 	env: envObj,
 	setEnv: (key, value) => {

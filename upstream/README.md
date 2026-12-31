@@ -34,7 +34,7 @@ A free, open-source GUI video and audio downloader for Windows, macOS, and Linux
   - [Linux](#linux-)
   - [macOS](#macos-)
 - [Localization](#internationalization-localization-)
-- [Building from source](#building-or-running-from-source-code)
+- [Building from source](#for-building-or-running-from-source-code)
 - [Supporting](#supporting)
 - [License](#license)
 
@@ -149,7 +149,7 @@ Translations into other languages are welcome. To update an existing translation
 
 ### Available languages ✅
 
-Arabic, Basque, Bengali, Chinese (Simplified), Chinese (Traditional), English, Finnish, French, German, Greek, Hindi, Hungarian, Italian, Japanese, Nepali, Persian, Polish, Portuguese (Brazil), Russian, Spanish, Turkish, Ukrainian, Vietnamese.
+Arabic, Basque, Bengali, Chinese (Simplified), Chinese (Traditional), English, Finnish, French, German, Greek, Hindi, Hungarian, Italian, Japanese, Nepali, Persian, Polish, Portuguese (Brazil), Portuguese (Portugal), Russian, Spanish, Turkish, Ukrainian, Vietnamese.
 
 <details>
 <summary>Contributors</summary>

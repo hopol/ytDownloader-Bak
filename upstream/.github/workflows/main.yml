@@ -1,0 +1,43 @@
+name: Build and Release
+on:
+    push:
+        branches: [release]
+    workflow_dispatch:
+
+permissions:
+    contents: read
+
+jobs:
+    create_draft:
+        if: github.event_name == 'push'
+        permissions:
+            contents: write
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@v7
+              with:
+                  persist-credentials: false
+            - name: Create or reuse draft
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: |
+                  tag="v$(node -p "require('./package.json').version")"
+                  if draft=$(gh release view "$tag" --json isDraft --jq .isDraft); then
+                      test "$draft" = true || { echo "$tag is already published"; exit 1; }
+                  else
+                      gh release create "$tag" --draft --title "$tag" --notes "Automated build artifacts."
+                  fi
+
+    build_and_release:
+        needs: create_draft
+        permissions:
+            contents: write
+        uses: ./.github/workflows/packages.yml
+        with:
+            release: true
+        secrets:
+            SNAPCRAFT_TOKEN: ${{ secrets.SNAPCRAFT_TOKEN }}
+
+    check_package:
+        if: github.event_name == 'workflow_dispatch'
+        uses: ./.github/workflows/packages.yml

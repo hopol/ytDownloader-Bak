@@ -1,4 +1,7 @@
-import { getId, formatTime, escapeHtml, buildCodecFilter, isAutoScrollEnabled, setAutoScrollEnabled, scrollItemIntoView, parseCustomArgs, filterPlaylistArgs, bridgeAbortSignal } from "./utils.js";
+import { browserRunner } from "./browser.js";
+import { thumbnailArgs, startMediaDownload } from "./thumbnail.js";
+import { notifyDownload, getId, formatTime, escapeHtml, buildCodecFilter, isAutoScrollEnabled, setAutoScrollEnabled, scrollItemIntoView, parseCustomArgs, filterPlaylistArgs, bridgeAbortSignal } from "./utils.js";
+import { clearError, explainError, showError, showInputError } from "./errors.js";
 
 const {
 	clipboard,
@@ -112,16 +115,12 @@ const playlistDownloader = {
 			closeHiddenBtn: container.querySelector("#closeHiddenPlaylist") || container.querySelector("#closeHidden") || getId("closeHidden"),
 
 			playlistNameDisplay: container.querySelector("#playlistName") || getId("playlistName"),
-			errorMsgDisplay: container.querySelector("#incorrectMsgPlaylist") || container.querySelector("#incorrectMsg") || getId("incorrectMsg"),
-			errorBtn: container.querySelector("#errorBtnPlaylist") || container.querySelector("#errorBtn") || getId("errorBtn"),
-			errorDetails: container.querySelector("#errorDetailsPlaylist") || container.querySelector("#errorDetails") || getId("errorDetails"),
+			error: container.querySelector("#playlistError"),
 
 			// Selective Mode UI
 			pasteLinkSelectiveBtn: container.querySelector("#pasteLinkSelective"),
 			selectiveLoadingWrapper: container.querySelector("#loadingWrapperPlaylistSelective"),
-			selectiveIncorrectMsg: container.querySelector("#incorrectMsgSelective"),
-			selectiveErrorBtn: container.querySelector("#errorBtnSelective"),
-			selectiveErrorDetails: container.querySelector("#errorDetailsSelective"),
+			selectiveError: container.querySelector("#selectiveError"),
 			selectiveContent: container.querySelector("#selectiveContent"),
 			selectiveTitle: container.querySelector("#selectivePlaylistTitle"),
 			selectiveChannel: container.querySelector("#selectivePlaylistChannel"),
@@ -174,9 +173,6 @@ const playlistDownloader = {
 
 			if (this.ui.pathDisplay) {
 				this.ui.pathDisplay.textContent = this.state.downloadDir;
-			}
-			if (this.ui.videoToggle) {
-				this.ui.videoToggle.style.backgroundColor = "var(--box-toggleOn)";
 			}
 			this.updateVideoTypeVisibility();
 			this._updateEmptyStateUI();
@@ -350,19 +346,6 @@ const playlistDownloader = {
 		this.ui.closeHiddenBtn?.addEventListener("click", () =>
 			this.hideOptions(true),
 		);
-		this.ui.errorBtn?.addEventListener("click", () => {
-			if (!this.ui.errorDetails) return;
-			const isHidden =
-				this.ui.errorDetails.style.display === "none" ||
-				this.ui.errorDetails.style.display === "";
-			this.ui.errorDetails.style.display = isHidden ? "block" : "none";
-			if (this.ui.errorBtn) {
-				this.ui.errorBtn.textContent =
-					(window.i18n ? window.i18n.__("errorDetails") : "Error Details") +
-					(isHidden ? " ▼" : " ◀");
-			}
-		});
-
 		// Selective Mode events
 		this.ui.pasteLinkSelectiveBtn?.addEventListener("click", () =>
 			this.pasteLinkSelective(),
@@ -399,14 +382,6 @@ const playlistDownloader = {
 		const autoScrollInit = isAutoScrollEnabled();
 		this.ui.playlistBatchAutoScrollBtn?.classList.toggle("active", autoScrollInit);
 		this.ui.selectiveAutoScrollBtn?.classList.toggle("active", autoScrollInit);
-
-		this.ui.selectiveErrorBtn?.addEventListener("click", () => {
-			const isHidden = this.ui.selectiveErrorDetails.style.display === "none";
-			this.ui.selectiveErrorDetails.style.display = isHidden ? "block" : "none";
-			this.ui.selectiveErrorBtn.textContent =
-				(window.i18n ? window.i18n.__("errorDetails") : "Error Details") +
-				(isHidden ? " ▼" : " ◀");
-		});
 
 		this.ui.preferenceWinBtn?.addEventListener("click", () =>
 			this.navigate("page", "/preferences.html"),
@@ -472,7 +447,7 @@ const playlistDownloader = {
 				this.ui.downloadList &&
 				this.ui.downloadList.children.length > 0;
 
-			if (optionsVisible || hasDownloads || this.state.isDownloading) {
+			if (optionsVisible || hasDownloads || this.state.isDownloading || this.ui.error?.hasChildNodes()) {
 				emptyBatch.style.display = "none";
 			} else {
 				emptyBatch.style.display = "flex";
@@ -493,6 +468,7 @@ const playlistDownloader = {
 				this.selectiveState.entries.length > 0;
 
 			if (
+				this.ui.selectiveError?.hasChildNodes() ||
 				selectiveContentVisible ||
 				loadingVisible ||
 				hasEntries ||
@@ -526,34 +502,33 @@ const playlistDownloader = {
 		this.fetchSelectivePlaylist(rawUrl);
 	},
 
-	async fetchSelectivePlaylist(rawUrl) {
+	async fetchSelectivePlaylist(rawUrl, source = null) {
 		let url;
 		try {
 			url = this.validateUrl(rawUrl);
 		} catch (_) {
-			this.handleSelectiveError(
-				window.i18n ? window.i18n.__("errorNetworkOrUrl") : "Invalid URL",
-				rawUrl,
-			);
+			showInputError(this.ui.selectiveError, rawUrl);
+			this._updateEmptyStateUI();
 			return;
 		}
 
-		await this.updateDynamicConfig();
-
+		this.selectiveState.cookieOverride = source;
 		this.selectiveState.url = url;
 		this.selectiveState.isFetching = true;
 		this.selectiveState.entries = [];
 		this.renderSelectiveItems();
 
 		if (this.ui.selectiveLoadingWrapper) this.ui.selectiveLoadingWrapper.style.display = "flex";
-		if (this.ui.selectiveIncorrectMsg) this.ui.selectiveIncorrectMsg.textContent = "";
-		if (this.ui.selectiveErrorBtn) this.ui.selectiveErrorBtn.style.display = "none";
-		if (this.ui.selectiveErrorDetails) {
-			this.ui.selectiveErrorDetails.style.display = "none";
-			this.ui.selectiveErrorDetails.textContent = "";
-		}
+		clearError(this.ui.selectiveError);
 		if (this.ui.selectiveContent) this.ui.selectiveContent.style.display = "none";
 		this._updateEmptyStateUI();
+
+		try {
+			await this.updateDynamicConfig();
+		} catch (error) {
+			this.handleSelectiveError(error, url);
+			return;
+		}
 
 		const args = [
 			"--yes-playlist",
@@ -562,7 +537,7 @@ const playlistDownloader = {
 			"--no-warnings",
 			"--compat-options",
 			"no-youtube-unavailable-videos",
-			...(this.config.cookie.arg && this.config.cookie.val
+			...(!this.selectiveState.cookieOverride && this.config.cookie.arg && this.config.cookie.val
 				? [this.config.cookie.arg, this.config.cookie.val]
 				: []),
 			...(this.config.proxy
@@ -574,15 +549,14 @@ const playlistDownloader = {
 		const wrap = this.state.ytDlpWrap;
 
 		if (!wrap) {
-			this.selectiveState.isFetching = false;
-			if (this.ui.selectiveLoadingWrapper) this.ui.selectiveLoadingWrapper.style.display = "none";
 			this.handleSelectiveError("yt-dlp binary not configured", url);
 			return;
 		}
 
 		try {
 			await window.app.waitForYtDlpUpdate(getId("processingPlaylistSelective"));
-			const proc = wrap.exec(args, { shell: false });
+			const runner = await this.cookieRunner(this.selectiveState, url);
+			const proc = runner.exec(args, { shell: false });
 			let stdout = "";
 			let stderr = "";
 
@@ -593,7 +567,9 @@ const playlistDownloader = {
 				stderr += typeof data === "string" ? data : data.toString();
 			});
 
+			let failed = false;
 			proc.on("close", () => {
+				if (failed) return;
 				this.selectiveState.isFetching = false;
 				if (this.ui.selectiveLoadingWrapper) this.ui.selectiveLoadingWrapper.style.display = "none";
 
@@ -665,25 +641,19 @@ const playlistDownloader = {
 						this.renderSelectiveItems();
 						this._updateEmptyStateUI();
 					} else {
-						this.handleSelectiveError(
-							window.i18n ? window.i18n.__("errorNetworkOrUrl") : "No video entries found in playlist",
-							url,
-						);
+						this.handleSelectiveError(stderr, url, "errorEmptyPlaylist");
 					}
 				} catch (err) {
-					this.handleSelectiveError(err.message || "Failed to parse playlist data", url);
+					this.handleSelectiveError(err, url);
 				}
 			});
 
 			proc.on("error", (err) => {
-				this.selectiveState.isFetching = false;
-				if (this.ui.selectiveLoadingWrapper) this.ui.selectiveLoadingWrapper.style.display = "none";
-				this.handleSelectiveError(err.message || String(err), url);
+				failed = true;
+				this.handleSelectiveError(stderr || err, url);
 			});
 		} catch (err) {
-			this.selectiveState.isFetching = false;
-			if (this.ui.selectiveLoadingWrapper) this.ui.selectiveLoadingWrapper.style.display = "none";
-			this.handleSelectiveError(err.message || String(err), url);
+			this.handleSelectiveError(err, url);
 		}
 	},
 
@@ -836,6 +806,15 @@ const playlistDownloader = {
 		const label = card.querySelector(".selective-prog-text");
 		label.textContent = entry.progress.text;
 		label.title = entry.progress.text;
+		if (entry.status === "error") {
+			const button = document.createElement("button");
+			button.type = "button";
+			button.className = "selective-error-link";
+			button.textContent = entry.progress.text;
+			button.title = window.i18n.__("errorDetails");
+			button.onclick = () => window.app._showErrorModal(entry.title, entry.error);
+			label.replaceChildren(button);
+		}
 	},
 
 	toggleSelectAll() {
@@ -927,22 +906,32 @@ const playlistDownloader = {
 	async startSelectiveDownloads() {
 		const selectedEntries = this.selectiveState.entries.filter((e) => e.selected);
 		if (selectedEntries.length === 0) {
-			alert(window.i18n ? window.i18n.__("noVideosSelected") : "No videos selected");
+			this.handleSelectiveError("", "", "noVideosSelected");
 			return;
 		}
 
 		if (this.selectiveState.isDownloading) return;
 
+		clearError(this.ui.selectiveError);
 		this.selectiveState.isDownloading = true;
 		this.selectiveState.isCancelled = false;
 		this.selectiveState.activeControllers = [];
 		const controllers = this.selectiveState.activeControllers;
+		const ownsRun = () => controllers === this.selectiveState.activeControllers;
 
 		if (this.ui.selectiveDownloadBtn) this.ui.selectiveDownloadBtn.style.display = "none";
 		if (this.ui.selectiveStopBtn) this.ui.selectiveStopBtn.style.display = "inline-flex";
 		if (this.ui.selectiveOpenFolderBtn) this.ui.selectiveOpenFolderBtn.style.display = "inline-flex";
 
-		await this.updateDynamicConfig();
+		try {
+			await this.updateDynamicConfig();
+		} catch (error) {
+			if (!ownsRun()) return;
+			this.stopSelectiveDownloads();
+			this.handleSelectiveError(error, "", "errorDownload");
+			return;
+		}
+		if (!ownsRun()) return;
 
 		let safePlaylistTitle = this.selectiveState.title || "Playlist";
 		safePlaylistTitle = safePlaylistTitle
@@ -967,13 +956,13 @@ const playlistDownloader = {
 		const totalSelected = selectedEntries.length;
 		this.selectiveState.totalCount = totalSelected;
 		this.selectiveState.completedCount = 0;
+		let failed = 0;
 		this.updateSelectiveOverallProgress(0, totalSelected);
-		if (controllers !== this.selectiveState.activeControllers) return;
 		const updateWait = new AbortController();
 		controllers.push(updateWait);
 		await window.app.waitForYtDlpUpdate(this.ui.selectiveProgressStatus, updateWait.signal);
 		controllers.pop();
-		if (controllers !== this.selectiveState.activeControllers) return;
+		if (!ownsRun()) return;
 
 		for (const [index, entry] of this.selectiveState.entries.entries()) {
 			if (!entry.selected) continue;
@@ -991,10 +980,11 @@ const playlistDownloader = {
 				entry.progress = { percent, text };
 				this.paintSelectiveProgress(getId(cardId), entry);
 			};
+			entry.status = "downloading";
 			progress(0, window.i18n.__("downloading"));
 
 			const abortController = new AbortController();
-			this.selectiveState.activeControllers.push(abortController);
+			controllers.push(abortController);
 
 			let formatArgs = [];
 			if (entry.type === "video") {
@@ -1042,6 +1032,7 @@ const playlistDownloader = {
 				Number(localStorage.getItem("concurrentFragments")) ||
 				1;
 
+			const customArgs = filterPlaylistArgs(parseCustomArgs(this.config.customArgs)).filter(Boolean);
 			const args = [
 				"--no-playlist",
 				"-o",
@@ -1054,15 +1045,14 @@ const playlistDownloader = {
 				...(this.state.jsRuntimePath
 					? ["--no-js-runtimes", "--js-runtime", this.state.jsRuntimePath]
 					: []),
-				...(this.config.cookie.arg && this.config.cookie.val
+				...(!this.selectiveState.cookieOverride && this.config.cookie.arg && this.config.cookie.val
 					? [this.config.cookie.arg, this.config.cookie.val]
 					: []),
 				...(this.config.proxy
 					? ["--no-check-certificate", "--proxy", this.config.proxy]
 					: []),
-				...filterPlaylistArgs(
-					parseCustomArgs(this.config.customArgs),
-				),
+				...thumbnailArgs(entry.type === "video" ? entry.format : entry.audioExt || "mp3"),
+				...customArgs,
 				...formatArgs,
 				entry.url,
 			].filter(Boolean);
@@ -1070,72 +1060,70 @@ const playlistDownloader = {
 			console.log(`Command: ${this.state.ytDlpPath}`, args.join(" "));
 
 			try {
-				await new Promise((resolve) => {
-					const proc = this.state.ytDlpWrap.exec(
-						args,
-						{ shell: false },
-						bridgeAbortSignal(abortController.signal),
+				const run = async (command, recovery = null) => {
+					const runner = await this.cookieRunner(this.selectiveState, entry.url);
+					return launch(runner, command, recovery);
+				};
+				const launch = (runner, command, recovery) => new Promise((resolve, reject) => {
+					const { proc, finishSingle, attempt } = startMediaDownload(
+						runner, command, abortController.signal, recovery?.attempt,
 					);
-
 					proc.on("progress", (prog) => {
+						if (!ownsRun()) return;
 						if (prog.percent) progress(prog.percent, prog.percent === 100
 							? window.i18n.__("processing")
 							: prog.percent + "% | " + (prog.currentSpeed || "0"));
 					});
 
-					proc.on("close", () => {
-						if (!this.selectiveState.isCancelled) {
-							progress(100, window.i18n.__("fileSaved"));
-							entry.status = "completed";
-							this.selectiveState.completedCount = (this.selectiveState.completedCount || 0) + 1;
-							this.updateSelectiveOverallProgress(this.selectiveState.completedCount, totalSelected);
-
-							// Add to history
-							try {
-								ipcRenderer.invoke("add-to-history", {
-									title: entry.title,
-									url: entry.url,
-									format: entry.type === "video" ? (entry.format || "mp4") : (entry.audioExt || "mp3"),
-									thumbnail: entry.thumbnail,
-									duration: entry.duration,
-									filePath: this.state.downloadDir,
-								});
-							} catch (_) { }
-						}
-						resolve();
+					let stderr = "";
+					proc.ytDlpProcess?.stderr?.on("data", data => {
+						stderr = (stderr + data).slice(-16000);
 					});
-
-					proc.on("error", (err) => {
-						if (this.selectiveState.isCancelled) {
-							progress(0, window.i18n.__("cancel"));
-						} else {
-							progress(0, err.message || window.i18n.__("errorNetworkOrUrl"));
-							entry.status = "error";
-							this.selectiveState.completedCount = (this.selectiveState.completedCount || 0) + 1;
-							this.updateSelectiveOverallProgress(this.selectiveState.completedCount, totalSelected);
-						}
-						resolve();
-					});
+					const done = async error => {
+						const retry = await finishSingle(Boolean(error) && ownsRun(), customArgs.length);
+						if (retry && ownsRun()) resolve(run(retry, { attempt, error }));
+						else if (!error && recovery && !attempt.recovered()) reject(recovery.error);
+						else if (error) reject(error);
+						else resolve();
+					};
+					proc.once("error", done);
+					proc.once("close", code => done(code === 0 ? null : new Error(stderr || "yt-dlp exited with code " + code)));
 				});
-			} catch (_) { }
-
-			this.selectiveState.activeControllers = this.selectiveState.activeControllers.filter(
-				(c) => c !== abortController,
-			);
+				await run(args);
+				if (!ownsRun()) return;
+				entry.status = "completed";
+				this.selectiveState.completedCount++;
+				progress(100, window.i18n.__("fileSaved"));
+				ipcRenderer.invoke("add-to-history", {
+					title: entry.title,
+					url: entry.url,
+					format: entry.type === "video" ? (entry.format || "mp4") : (entry.audioExt || "mp3"),
+					mediaType: entry.type,
+					thumbnail: entry.thumbnail,
+					duration: entry.duration,
+					filePath: this.state.downloadDir,
+				}).catch(console.error);
+			} catch (error) {
+				if (!ownsRun()) {
+					if (this.selectiveState.isCancelled) progress(0, window.i18n.__("cancel"));
+					return;
+				}
+				const {title, detail} = explainError(error);
+				entry.status = "error";
+				failed++;
+				entry.error = detail;
+				progress(0, title);
+			}
+			controllers.pop();
+			this.updateSelectiveOverallProgress(this.selectiveState.completedCount, totalSelected, failed);
 		}
 
 		this.selectiveState.isDownloading = false;
 		if (this.ui.selectiveDownloadBtn) this.ui.selectiveDownloadBtn.style.display = "inline-flex";
 		if (this.ui.selectiveStopBtn) this.ui.selectiveStopBtn.style.display = "none";
 
-		const completedEntries = selectedEntries.filter((e) => e.status === "completed");
-
-		if (!this.selectiveState.isCancelled && completedEntries.length > 0) {
-			const notify = new Notification("ytDownloader", {
-				body: window.i18n ? window.i18n.__("playlistDownloaded") : "Playlist download finished",
-				icon: "../assets/images/icon.png",
-			});
-			notify.onclick = () => this.openDownloadsFolder();
+		if (!this.selectiveState.isCancelled && this.selectiveState.completedCount === totalSelected) {
+			notifyDownload(window.i18n.__("playlistDownloaded"), "../assets/images/icon.png", () => this.openDownloadsFolder());
 		}
 	},
 
@@ -1155,25 +1143,10 @@ const playlistDownloader = {
 		this._updateEmptyStateUI();
 	},
 
-	handleSelectiveError(error, url = "") {
-		if (this.ui.selectiveIncorrectMsg) {
-			this.ui.selectiveIncorrectMsg.textContent = window.i18n
-				? window.i18n.__("errorNetworkOrUrl")
-				: "Some error has occurred. Check your network and use correct URL";
-		}
-		if (this.ui.selectiveErrorBtn) {
-			this.ui.selectiveErrorBtn.style.display = "inline-block";
-		}
-		if (this.ui.selectiveErrorDetails) {
-			const urlLabel = document.createElement("strong");
-			urlLabel.textContent = `URL: ${url}`;
-			this.ui.selectiveErrorDetails.replaceChildren(
-				urlLabel,
-				document.createElement("br"),
-				document.createElement("br"),
-				String(error),
-			);
-		}
+	handleSelectiveError(error, url = "", fallback = "errorLoad") {
+		this.selectiveState.isFetching = false;
+		if (this.ui.selectiveLoadingWrapper) this.ui.selectiveLoadingWrapper.style.display = "none";
+		showError(this.ui.selectiveError, error, {url, fallback});
 		this._updateEmptyStateUI();
 	},
 
@@ -1187,7 +1160,8 @@ const playlistDownloader = {
 		try {
 			this.state.url = this.validateUrl(this.state.url);
 		} catch (_) {
-			this.showError("Invalid URL");
+			showInputError(this.ui.error, this.state.url);
+			this._updateEmptyStateUI();
 			return;
 		}
 
@@ -1200,7 +1174,8 @@ const playlistDownloader = {
 			this._updateEmptyStateUI();
 
 			this.state.currentAbortController = new AbortController();
-			const baseArgs = this.buildBaseArgs();
+			const customArgs = filterPlaylistArgs(parseCustomArgs(this.config.customArgs)).filter(Boolean);
+			const baseArgs = this.buildBaseArgs(type, customArgs);
 			let specificArgs = [];
 
 			switch (type) {
@@ -1228,19 +1203,15 @@ const playlistDownloader = {
 			await window.app.waitForYtDlpUpdate(this.ui.playlistNameDisplay, signal);
 			if (signal.aborted) return;
 			console.log(`Command: ${this.state.ytDlpPath}`, allArgs.join(" "));
-			this.state.currentDownloadProcess = this.state.ytDlpWrap.exec(
-				allArgs,
-				{ shell: false },
-				bridgeAbortSignal(signal),
-			);
-
-			this.handleDownloadEvents(this.state.currentDownloadProcess, type);
+			await this.runBatch(allArgs, type, signal, null, customArgs.length);
 		} catch (error) {
 			this.showError(error);
 		}
 	},
 
-	buildBaseArgs() {
+	buildBaseArgs(type, customArgs) {
+		const format = type === "video" ? this.ui.videoTypeSelect.value
+			: type === "audio" ? this.ui.audioTypeSelect.value : null;
 		const { start, end } = this.config.playlistRange;
 		const outputPath = path.join(
 			this.state.downloadDir,
@@ -1271,7 +1242,7 @@ const playlistDownloader = {
 				? ["--no-js-runtimes", "--js-runtime", this.state.jsRuntimePath]
 				: []),
 
-			...(this.config.cookie.arg && this.config.cookie.val
+			...(!this.state.cookieOverride && this.config.cookie.arg && this.config.cookie.val
 				? [this.config.cookie.arg, this.config.cookie.val]
 				: []),
 
@@ -1279,9 +1250,8 @@ const playlistDownloader = {
 				? ["--no-check-certificate", "--proxy", this.config.proxy]
 				: []),
 
-			...filterPlaylistArgs(
-				parseCustomArgs(this.config.customArgs),
-			),
+			...thumbnailArgs(format),
+			...customArgs,
 
 			"--compat-options",
 			"no-youtube-unavailable-videos",
@@ -1330,13 +1300,6 @@ const playlistDownloader = {
 			}
 		}
 
-		const isYouTube =
-			this.state.url.includes("youtube.com/") ||
-			this.state.url.includes("youtu.be/");
-		const canEmbedThumb =
-			os.platform() !== "darwin" &&
-			localStorage.getItem("embedThumbnail") !== "false";
-
 		return [
 			...formatArgs,
 			"--embed-metadata",
@@ -1347,9 +1310,6 @@ const playlistDownloader = {
 			this.ui.subtitlesCheckbox.checked ? "srt" : "",
 			this.ui.subtitlesCheckbox.checked ? "--sub-langs" : "",
 			this.ui.subtitlesCheckbox.checked ? "all" : "",
-			videoType === "mp4" && isYouTube && canEmbedThumb
-				? "--embed-thumbnail"
-				: "",
 		].filter(Boolean);
 	},
 
@@ -1359,16 +1319,11 @@ const playlistDownloader = {
 		const isYouTube =
 			this.state.url.includes("youtube.com/") ||
 			this.state.url.includes("youtu.be/");
-		const canEmbedThumb =
-			os.platform() !== "darwin" &&
-			localStorage.getItem("embedThumbnail") !== "false";
-
 		if (isYouTube && format === "m4a" && quality === "auto") {
 			return [
 				"-f",
 				`ba[ext=${format}]/ba`,
 				"--embed-metadata",
-				canEmbedThumb ? "--embed-thumbnail" : "",
 			];
 		}
 
@@ -1379,10 +1334,6 @@ const playlistDownloader = {
 			"--audio-quality",
 			quality,
 			"--embed-metadata",
-			(format === "mp3" || (format === "m4a" && isYouTube)) &&
-				canEmbedThumb
-				? "--embed-thumbnail"
-				: "",
 		];
 	},
 
@@ -1409,10 +1360,21 @@ const playlistDownloader = {
 		];
 	},
 
-	handleDownloadEvents(process, type) {
-		let count = 0;
+	cookieRunner(state, url) {
+		return browserRunner(this.state.ytDlpWrap, url, state.cookieOverride || localStorage.getItem("cookieSource"));
+	},
 
+	async runBatch(args, type, signal, recovery = null, customArgCount = 0) {
+		const runner = await this.cookieRunner(this.state, this.state.url);
+		const rowsByIndex = recovery?.rowsByIndex ?? new Map();
+		const { proc: process, finish, attempt } = startMediaDownload(runner, args, signal, recovery?.attempt);
+		this.state.currentDownloadProcess = process;
+		let count = recovery?.count ?? 0;
+		this.state.currentLocalCount = recovery ? rowsByIndex.values().next().value : 0;
+
+		const ownsBatch = () => !signal.aborted && this.state.currentDownloadProcess === process;
 		process.on("ytDlpEvent", (_eventType, eventData) => {
+			if (!ownsBatch()) return;
 			const playlistTxt = "Downloading playlist: ";
 			if (eventData.includes(playlistTxt)) {
 				this.state.playlistName = eventData
@@ -1445,6 +1407,14 @@ const playlistDownloader = {
 			}
 
 			if (eventData.includes("[Item info]")) {
+				const eventItems = eventData.split(":::");
+				if (recovery) {
+					// Playlist indices can be sparse or start after the first item.
+					const row = rowsByIndex.get(eventItems[1]);
+					if (row === undefined) return;
+					this.state.currentLocalCount = row;
+					return;
+				}
 				const videoInfo = {
 					index: "",
 					title: "",
@@ -1452,8 +1422,6 @@ const playlistDownloader = {
 				};
 
 				try {
-					const eventItems = eventData.split(":::");
-
 					videoInfo.index = eventItems[1];
 					videoInfo.title = eventItems[2];
 
@@ -1486,6 +1454,7 @@ const playlistDownloader = {
 				} catch (error) { }
 
 				count++;
+				rowsByIndex.set(videoInfo.index, count);
 				this.state.originalCount++;
 				this.state.currentLocalCount = count;
 				this.state.completedPlaylistCount = Math.max(0, count - 1);
@@ -1495,8 +1464,9 @@ const playlistDownloader = {
 		});
 
 		process.on("progress", (progress) => {
-			const progressElement = getId(`p${count}`);
-			const barElement = getId(`bar${count}`);
+			if (!ownsBatch()) return;
+			const progressElement = getId(`p${this.state.currentLocalCount}`);
+			const barElement = getId(`bar${this.state.currentLocalCount}`);
 
 			if (barElement && progress.percent) {
 				barElement.style.width = `${progress.percent}%`;
@@ -1522,8 +1492,101 @@ const playlistDownloader = {
 			}
 		});
 
-		process.on("error", (error) => this.showError(error));
-		process.on("close", () => this.finishDownload(count));
+		let stderr = "";
+		process.ytDlpProcess?.stderr?.on("data", data => {
+			stderr = (stderr + data).slice(-16000);
+		});
+		const creditRecoveredRows = () => {
+			const unfinished = new Map();
+			for (const [index, row] of rowsByIndex) {
+				if (attempt.recovered([index])) {
+					this.completeBatchRow(row);
+					this.state.completedPlaylistCount++;
+				} else {
+					unfinished.set(index, row);
+				}
+			}
+			return unfinished;
+		};
+		const onAbort = () => {
+			if (this.state.currentDownloadProcess !== process) return;
+			const unfinished = creditRecoveredRows();
+			this.setBatchRetryStatus(unfinished, "cancel");
+			for (const group of recovery.groups) this.setBatchRetryStatus(group.rowsByIndex, "cancel");
+			if (![...unfinished.values()].includes(this.state.currentLocalCount)) {
+				this.state.currentLocalCount = unfinished.values().next().value ?? 0;
+			}
+			this.updateBatchOverallProgress(this.state.completedPlaylistCount, this.state.totalPlaylistCount);
+		};
+		if (recovery) signal.addEventListener("abort", onAbort, { once: true });
+		const done = async error => {
+			if (!signal.aborted) signal.removeEventListener("abort", onAbort);
+			const active = this.state.isDownloading && this.state.currentDownloadProcess === process;
+			const retry = finish(Boolean(error) && active, { batch: true, customArgCount });
+			if (!active || signal.aborted) return;
+			if (retry) {
+				const groups = [];
+				const failures = [];
+				const failedRows = new Set();
+				for (const command of [retry, ...attempt.remainingRetries()]) {
+					const retryRows = new Map();
+					const indices = command[command.indexOf("-I") + 1].split(",");
+					for (const index of indices) {
+						const row = rowsByIndex.get(index);
+						if (!row) continue;
+						retryRows.set(index, row);
+						failedRows.add(row);
+					}
+					// Later items may have already marked these rows as saved.
+					this.setBatchRetryStatus(retryRows, "statusError");
+					if (retryRows.size === indices.length) groups.push({ command, rowsByIndex: retryRows });
+					else failures.push(error);
+				}
+				this.state.completedPlaylistCount = count - failedRows.size;
+				if (!failedRows.has(count)) this.completeBatchRow(count);
+				// Configured break filters would be ORed with our identity checks.
+				if (groups.length) {
+					this.state.currentLocalCount = groups[0].rowsByIndex.values().next().value;
+					const cancelPending = () => {
+						if (this.state.currentDownloadProcess !== process) return;
+						for (const group of groups) this.setBatchRetryStatus(group.rowsByIndex, "cancel");
+					};
+					signal.addEventListener("abort", cancelPending, { once: true });
+					const safe = await this.state.ytDlpWrap.canUseBreakMatchFilters(args, bridgeAbortSignal(signal));
+					signal.removeEventListener("abort", cancelPending);
+					if (!ownsBatch()) return;
+					if (!safe) return this.showError(error);
+				}
+				recovery = { groups, count, attempt, error, failures };
+			} else if (recovery) {
+				const unfinished = creditRecoveredRows();
+				if (error || unfinished.size) recovery.failures.push(error || recovery.error);
+				this.setBatchRetryStatus(unfinished, "statusError");
+			} else {
+				return error ? this.showError(error) : this.finishDownload(count);
+			}
+
+			this.updateBatchOverallProgress(this.state.completedPlaylistCount, this.state.totalPlaylistCount);
+			while (recovery.groups.length && !signal.aborted) {
+				const group = recovery.groups.shift();
+				this.setBatchRetryStatus(group.rowsByIndex, "processing");
+				try {
+					await this.runBatch(group.command, type, signal, { ...recovery, rowsByIndex: group.rowsByIndex });
+					return;
+				} catch (err) {
+					recovery.failures.push(err);
+					this.setBatchRetryStatus(group.rowsByIndex, "statusError");
+				}
+			}
+			if (signal.aborted) return;
+			if (recovery.failures.length) {
+				this.showError(recovery.failures.map(err => err.message || String(err)).join("\n"));
+			} else {
+				this.finishDownload(count);
+			}
+		};
+		process.once("error", done);
+		process.once("close", code => done(code === 0 ? null : stderr || "yt-dlp exited with code " + code));
 	},
 
 	stopDownload() {
@@ -1574,29 +1637,45 @@ const playlistDownloader = {
 		}
 	},
 
-	updateSelectiveOverallProgress(completed, total) {
+	updateSelectiveOverallProgress(completed, total, failed = 0) {
 		if (!this.ui.selectiveOverallProgressCard) return;
 		this.ui.selectiveOverallProgressCard.style.display = "flex";
-		const percent = total > 0 ? Math.min(100, Math.round((completed / total) * 100)) : 0;
+		const percent = total > 0 ? Math.min(100, Math.round(((completed + failed) / total) * 100)) : 0;
 		if (this.ui.selectiveProgressFill) {
 			this.ui.selectiveProgressFill.style.width = `${percent}%`;
 		}
 		if (this.ui.selectiveProgressStatus) {
-			const completedLabel = window.i18n ? window.i18n.__("completed") : "Completed";
-			this.ui.selectiveProgressStatus.textContent = `${completed} / ${total} ${completedLabel} (${percent}%)`;
+			const counts = failed
+				? `${window.i18n.__("completed")}: ${completed} · ${window.i18n.__("statusError")}: ${failed}`
+				: `${completed} / ${total} ${window.i18n.__("completed")}`;
+			this.ui.selectiveProgressStatus.textContent = `${counts} (${percent}%)`;
 		}
 	},
 
 	async pasteLink() {
 		if (this.state.isDownloading) return;
-		this.state.url = await clipboard.readText();
-		this.ui.linkDisplay.textContent = ` ${this.state.url}`;
-		this.ui.optionsContainer.style.display = "block";
-		this.ui.optionsContainer.classList.remove("fade-out");
-		this.ui.optionsContainer.classList.add("fade-in");
-		this.ui.errorMsgDisplay.textContent = "";
-		this.ui.errorBtn.style.display = "none";
-		this._updateEmptyStateUI();
+		this.loadPlaylistUrl(await clipboard.readText());
+	},
+
+	setBatchRetryStatus(rows, status) {
+		for (const row of rows.values()) {
+			const bar = getId(`bar${row}`);
+			bar?.classList.remove("completed");
+			bar?.classList.toggle("cancelled", status === "cancel");
+			const progress = getId(`p${row}`);
+			if (progress) progress.textContent = window.i18n.__(status);
+		}
+	},
+
+	completeBatchRow(row) {
+		if (!row) return;
+		const progress = getId(`p${row}`);
+		const bar = getId(`bar${row}`);
+		if (progress) progress.textContent = window.i18n ? window.i18n.__("fileSaved") : "Completed";
+		if (bar) {
+			bar.style.width = "100%";
+			bar.classList.add("completed");
+		}
 	},
 
 	updatePlaylistUI(videoInfo, count, type) {
@@ -1617,16 +1696,7 @@ const playlistDownloader = {
 
 		const itemTitle = `${itemTypeLabel} ${this.state.originalCount}`;
 
-		if (count > 1) {
-			const prevProgress = getId(`p${count - 1}`);
-			const prevBar = getId(`bar${count - 1}`);
-			if (prevProgress)
-				prevProgress.textContent = window.i18n ? window.i18n.__("fileSaved") : "Completed";
-			if (prevBar) {
-				prevBar.style.width = "100%";
-				prevBar.classList.add("completed");
-			}
-		}
+		this.completeBatchRow(count - 1);
 
 		const thumbnailUrl =
 			typeof videoInfo.thumbnail === "string"
@@ -1709,17 +1779,7 @@ const playlistDownloader = {
 		const cookieSource =
 			localStorage.getItem("cookieSource") ||
 			(localStorage.getItem("browser") ? "browser" : "none");
-		const cookiesPath = await ipcRenderer.invoke("get-cookies-path");
-
 		if (
-			cookieSource === "file" &&
-			cookiesPath &&
-			fs.existsSync(cookiesPath) &&
-			fs.statSync(cookiesPath).size > 0
-		) {
-			this.config.cookie.arg = "--cookies";
-			this.config.cookie.val = cookiesPath;
-		} else if (
 			cookieSource === "browser" &&
 			localStorage.getItem("browser")
 		) {
@@ -1765,12 +1825,7 @@ const playlistDownloader = {
 		}
 		this.state.totalPlaylistCount = 0;
 		this.state.completedPlaylistCount = 0;
-		if (this.ui.errorBtn) this.ui.errorBtn.style.display = "none";
-		if (this.ui.errorDetails) {
-			this.ui.errorDetails.style.display = "none";
-			this.ui.errorDetails.textContent = "";
-		}
-		if (this.ui.errorMsgDisplay) this.ui.errorMsgDisplay.style.display = "none";
+		clearError(this.ui.error);
 		if (this.ui.stopDownloadBtn) this.ui.stopDownloadBtn.style.display = "none";
 
 		if (!justHide) {
@@ -1808,18 +1863,11 @@ const playlistDownloader = {
 		if (this.ui.pasteLinkBtn) this.ui.pasteLinkBtn.style.display = "inline-block";
 		if (this.ui.openDownloadsBtn) this.ui.openDownloadsBtn.style.display = "inline-block";
 
-		const notify = new Notification("ytDownloader", {
-			body: window.i18n
-				? window.i18n.__("playlistDownloaded")
-				: "Playlist download finished",
-			icon: "../assets/images/icon.png",
-		});
-
-		notify.onclick = () => this.openDownloadsFolder();
+		notifyDownload(window.i18n.__("playlistDownloaded"), "../assets/images/icon.png", () => this.openDownloadsFolder());
 		this._updateEmptyStateUI();
 	},
 
-	showError(error) {
+	showError(error, fallback = "errorDownload") {
 		if (
 			this.state.isCancelled ||
 			error?.name === "AbortError" ||
@@ -1836,19 +1884,7 @@ const playlistDownloader = {
 		if (this.ui.openDownloadsBtn) this.ui.openDownloadsBtn.style.display = "none";
 		if (this.ui.optionsContainer) this.ui.optionsContainer.style.display = "block";
 		if (this.ui.playlistNameDisplay) this.ui.playlistNameDisplay.textContent = "";
-		if (this.ui.errorMsgDisplay) {
-			this.ui.errorMsgDisplay.textContent = window.i18n
-				? window.i18n.__("errorNetworkOrUrl")
-				: "Some error has occurred. Check your network and use correct URL";
-			this.ui.errorMsgDisplay.style.display = "block";
-			this.ui.errorMsgDisplay.title = error?.toString?.() || String(error);
-		}
-		if (this.ui.errorBtn) this.ui.errorBtn.style.display = "inline-block";
-		if (this.ui.errorDetails) {
-			this.ui.errorDetails.innerHTML = `<strong>URL: ${escapeHtml(
-				this.state.url
-			)}</strong><br><br>${escapeHtml(error?.toString?.() || String(error))}`;
-		}
+		showError(this.ui.error, error, {url: this.state.url, fallback});
 		this._updateEmptyStateUI();
 	},
 
@@ -1947,32 +1983,31 @@ const playlistDownloader = {
 		return parsed.toString();
 	},
 
-	loadPlaylistUrl(rawUrl) {
+	loadPlaylistUrl(rawUrl, source = null) {
 		if (!this.ui.linkDisplay && !this.ui.selectiveContent) {
 			this.initUI();
 		}
-		let url;
-		try {
-			url = this.validateUrl(rawUrl);
-		} catch (_) {
-			url = String(rawUrl ?? "").trim();
-		}
 		if (this.state.currentMode === "selective") {
 			if (this.selectiveState.isFetching || this.selectiveState.isDownloading) return;
-			this.fetchSelectivePlaylist(url);
-		} else {
-			if (this.state.isDownloading) return;
-			this.state.url = url;
-			if (this.ui.linkDisplay) this.ui.linkDisplay.textContent = ` ${url}`;
-			if (this.ui.optionsContainer) {
-				this.ui.optionsContainer.style.display = "block";
-				this.ui.optionsContainer.classList.remove("fade-out");
-				this.ui.optionsContainer.classList.add("fade-in");
-			}
-			if (this.ui.errorMsgDisplay) this.ui.errorMsgDisplay.textContent = "";
-			if (this.ui.errorBtn) this.ui.errorBtn.style.display = "none";
-			this._updateEmptyStateUI();
+			return this.fetchSelectivePlaylist(rawUrl, source);
 		}
+		if (this.state.isDownloading) return;
+		try {
+			this.state.cookieOverride = source;
+			this.state.url = this.validateUrl(rawUrl);
+		} catch {
+			this.state.url = "";
+			this.ui.optionsContainer.style.display = "none";
+			showInputError(this.ui.error, rawUrl);
+			this._updateEmptyStateUI();
+			return;
+		}
+		this.ui.linkDisplay.textContent = ` ${this.state.url}`;
+		this.ui.optionsContainer.style.display = "block";
+		this.ui.optionsContainer.classList.remove("fade-out");
+		this.ui.optionsContainer.classList.add("fade-in");
+		clearError(this.ui.error);
+		this._updateEmptyStateUI();
 	},
 };
 

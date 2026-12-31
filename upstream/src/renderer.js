@@ -1,3 +1,7 @@
+import { downloadMedia, explainMediaError, shouldOfferMedia } from "./media.js";
+import {initBrowser, browserRunner, importsReady} from "./browser.js";
+import {initSearch} from "./search.js";
+import { thumbnailArgs, startMediaDownload } from "./thumbnail.js";
 import {
 	getId as $,
 	escapeHtml,
@@ -21,8 +25,10 @@ import {
 	scrollItemIntoView,
 	parseCustomArgs,
 	bridgeAbortSignal,
+	notifyDownload,
 } from "./utils.js";
 import {selectVideo, selectAudio} from "./index.js";
+import {bindCopy, clearError, explainError, settingsButton, showError, showInputError} from "./errors.js";
 
 const {
 	shell,
@@ -42,7 +48,6 @@ const {
 	unlinkSync,
 	readFileSync,
 	readdirSync,
-	statSync,
 	realpathSync,
 	execSync,
 	spawn,
@@ -57,13 +62,7 @@ const CONSTANTS = {
 	DOM_IDS: {
 		// Main UI
 		PASTE_URL_BTN: "pasteUrl",
-		SEARCH_INPUT: "searchQuery",
-		SEARCH_BTN: "searchBtn",
-		SEARCH_RESULTS: "searchResults",
 		LOADING_WRAPPER: "loadingWrapper",
-		INCORRECT_MSG: "incorrectMsg",
-		ERROR_BTN: "errorBtn",
-		ERROR_DETAILS: "errorDetails",
 		PATH_DISPLAY: "path",
 		SELECT_LOCATION_BTN: "selectLocation",
 		DOWNLOAD_LIST: "list",
@@ -72,13 +71,11 @@ const CONSTANTS = {
 		// Hidden Info Panel
 		HIDDEN_PANEL: "hidden",
 		CLOSE_HIDDEN_BTN: "closeHidden",
-		TITLE_CONTAINER: "title",
 		TITLE_INPUT: "titleName",
 		URL_INPUTS: ".url",
 		AUDIO_PRESENT_SECTION: "audioPresent",
 		QUIT_APP_BTN: "quitAppBtn",
 		// Format Selectors
-		VIDEO_FORMAT_SELECT_CONTAINER: "videoFormatSelectContainer",
 		VIDEO_FORMAT_SELECT: "videoFormatSelect",
 		AUDIO_FORMAT_SELECT: "audioFormatSelect",
 		AUDIO_FOR_VIDEO_FORMAT_SELECT: "audioForVideoFormatSelect",
@@ -168,7 +165,6 @@ const CONSTANTS = {
 		SHOW_MORE_FORMATS: "showMoreFormats",
 		EMBED_THUMBNAIL: "embedThumbnail",
 		COOKIE_SOURCE: "cookieSource",
-		NETSCAPE_COOKIES: "netscapeCookies",
 		BROWSER_COOKIES: "browser",
 		PROXY_MODE: "proxyMode",
 		PROXY: "proxy",
@@ -226,12 +222,9 @@ class YtDownloaderApp {
 				audioQuality: "",
 				videoCodec: "avc1",
 				showMoreFormats: false,
-				embedThumbnail: true,
 				proxyMode: "system",
 				proxy: "",
 				cookieSource: "none",
-				cookiesPath: "",
-				netscapeCookies: "",
 				browserForCookies: "",
 				customYtDlpArgs: "",
 				videoOutputTemplate: "%(title)s.%(ext)s",
@@ -261,6 +254,7 @@ class YtDownloaderApp {
 	 */
 	async initialize() {
 		await Promise.all([window.i18nReady, this._setupDirectories()]);
+		if (await importsReady) showPopup(window.i18n.__("cookieStorageError"), true);
 		this._configureTray();
 		this._configureGlobalHotkey();
 		this._setupAutoUpdaterListeners();
@@ -276,6 +270,13 @@ class YtDownloaderApp {
 			window.addEventListener("ytdownloader-reload-binaries", () => {
 				this.reloadBinaries();
 			});
+			const updateSubscriptionSettings = (event) => {
+				if (event.target.closest?.("#view-preferences")) {
+					this._syncSubscriptionSettings();
+				}
+			};
+			document.addEventListener("input", updateSubscriptionSettings);
+			document.addEventListener("change", updateSubscriptionSettings);
 
 			// Defer background cleanup of orphaned temp files so it doesn't block startup
 			setTimeout(() => {
@@ -300,7 +301,7 @@ class YtDownloaderApp {
 			this.isInitialized = true;
 		} catch (error) {
 			console.error("Initialization failed:", error);
-			$(CONSTANTS.DOM_IDS.INCORRECT_MSG).textContent = error.message;
+			this._showError(error, "", "errorStartup");
 			const pasteBtn = $(CONSTANTS.DOM_IDS.PASTE_URL_BTN);
 			if (pasteBtn) pasteBtn.style.display = "none";
 		}
@@ -315,6 +316,32 @@ class YtDownloaderApp {
 		const ytDlp = mock || YTDlpWrap.new(ytDlpPath);
 		window.AppBinaries = { ytDlpPath, ytDlp, ffmpegPath, jsRuntimePath };
 		Object.assign(this.state, window.AppBinaries);
+		this._syncSubscriptionSettings();
+	}
+
+	_syncSubscriptionSettings() {
+		if (!this.state.ytDlpPath || window.electronAPI.isTest) return;
+		const keys = CONSTANTS.LOCAL_STORAGE_KEYS;
+		const savedBrowser = localStorage.getItem(keys.BROWSER_COOKIES);
+		const cookieSource = localStorage.getItem(keys.COOKIE_SOURCE) || (savedBrowser ? "browser" : "none");
+		const proxy = localStorage.getItem(keys.PROXY) || "";
+		const config = {
+			embedThumbnail: localStorage.getItem(keys.EMBED_THUMBNAIL) !== "false",
+			ytDlpPath: this.state.ytDlpPath,
+			ffmpegPath: this.state.ffmpegPath,
+			jsRuntimePath: this.state.jsRuntimePath,
+			browser: cookieSource === "browser" ? savedBrowser || "chrome" : "",
+			cookieSource,
+			proxy,
+			proxyMode: localStorage.getItem(keys.PROXY_MODE) || (proxy ? "custom" : "system"),
+		};
+		const snapshot = JSON.stringify(config);
+		if (snapshot === this.subscriptionSettingsSnapshot) return;
+		this.subscriptionSettingsSnapshot = snapshot;
+		ipcRenderer.invoke("subscriptions:configure", config).catch((error) => {
+			if (this.subscriptionSettingsSnapshot === snapshot) this.subscriptionSettingsSnapshot = null;
+			console.error("Could not configure subscriptions:", error);
+		});
 	}
 
 	/**
@@ -772,7 +799,9 @@ class YtDownloaderApp {
 		}
 
 		localStorage.setItem(CONSTANTS.LOCAL_STORAGE_KEYS.YT_DLP_PATH, executablePath);
-		this._runBackgroundUpdate(executablePath, isManaged);
+		if (!(window.electronAPI.isTest && env?.YTDOWNLOADER_AUTO_UPDATES === "0")) {
+			this._runBackgroundUpdate(executablePath, isManaged);
+		}
 
 		return executablePath;
 	}
@@ -879,7 +908,7 @@ class YtDownloaderApp {
 			const releaseChannel = localStorage.getItem("ytdlpChannel") || "nightly";
 			const updateProc = brewExecutable
 				? spawnFn(brewExecutable, ["upgrade", "yt-dlp"])
-				: spawnFn(executablePath, isManaged ? ["--update-to", releaseChannel] : ["--update"]);
+				: spawnFn(executablePath, ["--ignore-config", ...(isManaged ? ["--update-to", releaseChannel] : ["--update"])]);
 
 			this.updateProcessPath = executablePath;
 			const notice = $("ytDlpUpdateNotice");
@@ -1172,10 +1201,6 @@ class YtDownloaderApp {
 			localStorage.getItem(
 				CONSTANTS.LOCAL_STORAGE_KEYS.SHOW_MORE_FORMATS,
 			) === "true";
-		prefs.embedThumbnail =
-			localStorage.getItem(
-				CONSTANTS.LOCAL_STORAGE_KEYS.EMBED_THUMBNAIL,
-			) !== "false";
 		prefs.proxyMode =
 			localStorage.getItem(CONSTANTS.LOCAL_STORAGE_KEYS.PROXY_MODE) ||
 			(localStorage.getItem(CONSTANTS.LOCAL_STORAGE_KEYS.PROXY)
@@ -1207,27 +1232,6 @@ class YtDownloaderApp {
 			(localStorage.getItem(CONSTANTS.LOCAL_STORAGE_KEYS.BROWSER_COOKIES)
 				? "browser"
 				: "none");
-		prefs.netscapeCookies =
-			localStorage.getItem(
-				CONSTANTS.LOCAL_STORAGE_KEYS.NETSCAPE_COOKIES,
-			) || "";
-		try {
-			prefs.cookiesPath = await ipcRenderer.invoke("get-cookies-path");
-			if (
-				prefs.cookieSource === "file" &&
-				prefs.cookiesPath &&
-				prefs.netscapeCookies &&
-				prefs.netscapeCookies.trim()
-			) {
-				writeFileSync(prefs.cookiesPath, prefs.netscapeCookies, {
-					encoding: "utf8",
-					mode: 0o600,
-				});
-			}
-		} catch (e) {
-			console.error("Error setting up cookies path:", e);
-		}
-
 		prefs.browserForCookies =
 			localStorage.getItem(
 				CONSTANTS.LOCAL_STORAGE_KEYS.BROWSER_COOKIES,
@@ -1244,10 +1248,7 @@ class YtDownloaderApp {
 			localStorage.getItem("filenameTemplateAudio") ||
 			"%(title)s.%(ext)s";
 
-		const maxDownloads = Number(
-			localStorage.getItem(CONSTANTS.LOCAL_STORAGE_KEYS.MAX_DOWNLOADS),
-		);
-		this.state.maxActiveDownloads = maxDownloads >= 1 ? maxDownloads : 5;
+		this._loadDownloadLimit();
 
 		const concurrentFragments = Number(
 			localStorage.getItem(
@@ -1282,17 +1283,9 @@ class YtDownloaderApp {
 	 * Returns yt-dlp cookie arguments based on user preference.
 	 * @returns {string[]}
 	 */
-	_getCookieArgs() {
-		const {cookieSource, browserForCookies, cookiesPath} =
-			this.state.preferences;
-		if (
-			cookieSource === "file" &&
-			cookiesPath &&
-			existsSync(cookiesPath) &&
-			statSync(cookiesPath).size > 0
-		) {
-			return ["--cookies", cookiesPath];
-		}
+	_getCookieArgs(source) {
+		if (source) return [];
+		const {cookieSource, browserForCookies} = this.state.preferences;
 		if (cookieSource === "browser" && browserForCookies) {
 			return ["--cookies-from-browser", browserForCookies];
 		}
@@ -1324,11 +1317,48 @@ class YtDownloaderApp {
 				);
 				this._updateAutoModeUI();
 			});
+		$("downloadDestination").onclick = () => $("homePathPicker").click();
 		document
 			.getElementById("homePathPicker")
 			?.addEventListener("click", () =>
 				ipcRenderer.send("select-location-main", ""),
 			);
+
+		const home = $("view-home");
+		const editable = 'input, textarea:not(#batchUrlsInput), [contenteditable]';
+		home.addEventListener("dragover", event => {
+			const types = event.dataTransfer.types;
+			if (types.includes("Files") || this.state.isFetchingInfo || this.state.isBatchRunning) return;
+			if (!types.includes("text/uri-list") && !types.includes("text/plain")) return;
+			if (event.target.closest(editable)) {
+				home.classList.remove("drag-over");
+				return;
+			}
+			event.preventDefault();
+			event.dataTransfer.dropEffect = "copy";
+			home.classList.add("drag-over");
+		});
+		home.addEventListener("dragleave", event => {
+			if (!home.contains(event.relatedTarget)) home.classList.remove("drag-over");
+		});
+		home.addEventListener("drop", event => {
+			home.classList.remove("drag-over");
+			if (event.target.closest(editable)) return;
+			event.preventDefault();
+			if (event.dataTransfer.files.length || this.state.isFetchingInfo || this.state.isBatchRunning) return;
+			const text = event.dataTransfer.getData("text/uri-list") || event.dataTransfer.getData("text/plain");
+			const links = text.split(/\r?\n/).map(line => line.trim())
+				.filter(line => this._isSafeWebUrl(line));
+			if (!links.length) return;
+			if (this.state.mode === "single" && links.length === 1) {
+				this.getInfo(links[0]);
+				return;
+			}
+			if (this.state.mode === "single") this._switchHomeMode("multiple");
+			const input = $("batchUrlsInput");
+			input.value = [input.value.trimEnd(), ...links].filter(Boolean).join("\n");
+			input.focus();
+		});
 
 		// Batch controls listeners
 		document
@@ -1365,25 +1395,42 @@ class YtDownloaderApp {
 				this.state.batchPreset.format = e.target.value;
 			});
 
-		$(CONSTANTS.DOM_IDS.SEARCH_BTN)?.addEventListener("click", () => {
-			const query = $(CONSTANTS.DOM_IDS.SEARCH_INPUT).value.trim();
-			if (query) {
-				this.searchYoutube(query);
+		ipcRenderer.on("mediaReleased", (_, { id }) => {
+			if (this.pendingMedia?.id === id) this.pendingMedia = null;
+			for (const action of document.querySelectorAll("[data-media-attempt]")) {
+				if (action.dataset.mediaAttempt === id) action.remove();
 			}
 		});
-		$(CONSTANTS.DOM_IDS.SEARCH_INPUT)?.addEventListener(
-			"keydown",
-			(event) => {
-				if (event.key === "Enter") {
-					const query = $(
-						CONSTANTS.DOM_IDS.SEARCH_INPUT,
-					).value.trim();
-					if (query) {
-						this.searchYoutube(query);
-					}
-				}
-			},
-		);
+		this.openMedia = initBrowser((url, source, attempt) => {
+			const playlist = window.playlistDownloader;
+			if (this.state.isFetchingInfo || this.state.isBatchRunning ||
+				$(CONSTANTS.DOM_IDS.PASTE_URL_BTN)?.disabled ||
+				(this.isPlaylistUrl(url) && (playlist.state.isDownloading ||
+					playlist.selectiveState.isFetching || playlist.selectiveState.isDownloading))) return false;
+			window.switchView("view-home");
+			if (this.state.mode !== "single") this._switchHomeMode("single");
+			this.getInfo(url, false, source, attempt);
+			return true;
+		}, job => {
+			this._clearError();
+			this._loadDownloadLimit();
+			job.directory = this.state.downloadDir;
+			job.template = localStorage.getItem("filenameTemplateVideo");
+			if (this._canStartDownload()) this._startDownload(job);
+			else {
+				this._queueDownload(job);
+				if (job.media.follow) $("browserMessage").textContent = i18n.__("queued");
+			}
+		});
+
+		$("mediaPicker").addEventListener("close", () => {
+			if (this.pendingMedia && this.openMedia(this.pendingMedia)) this.pendingMedia = null;
+		});
+
+		initSearch((query, start, end) => this.searchYoutube(query, start, end), (url) => {
+			window.switchView("view-home");
+			this.getInfo(url);
+		});
 		document.addEventListener("keydown", (event) => {
 			const viewHome = document.getElementById("view-home");
 			if (!viewHome || viewHome.classList.contains("hidden")) return;
@@ -1458,13 +1505,6 @@ class YtDownloaderApp {
 			this._clearAllDownloaded(),
 		);
 
-		// Error details
-		$(CONSTANTS.DOM_IDS.ERROR_DETAILS)?.addEventListener("click", async (e) => {
-			// @ts-ignore
-			await clipboard.writeText(e.target.innerText);
-			this._showPopup(i18n.__("copiedText"), false);
-		});
-
 		$(CONSTANTS.DOM_IDS.QUIT_APP_BTN)?.addEventListener("click", () => {
 			ipcRenderer.send("quit", "quit");
 		});
@@ -1482,6 +1522,29 @@ class YtDownloaderApp {
 				}
 			},
 		);
+
+		$("resetHomeRange").addEventListener("click", () => {
+			$("min-time").focus();
+			this.setVideoLength(Number($("max-slider").max));
+			$("advanced").dispatchEvent(new Event("input"));
+		});
+		$("resetHomeOptions").addEventListener("click", () => {
+			const audioOnly = $("audioToggle").querySelector("button").ariaPressed === "true";
+			$(audioOnly ? "advancedAudioToggle" : "advancedVideoToggle").focus();
+			this.setVideoLength(Number($("max-slider").max));
+			for (const id of ["quitChecked", "subChecked", "compatibleModeChecked"]) {
+				$(id).checked = false;
+			}
+			const output = $("homeOutputFormatSelect");
+			output.disabled = false;
+			output.value = "auto";
+			const language = $("subLanguageSelect");
+			language.value = Array.from(language.options).find(option => option.defaultSelected)?.value ?? "";
+			$("subFormatSelect").value = "srt";
+			$("customArgsInputHome").value = "";
+			$("homeCustomOptions").open = false;
+			$("advanced").dispatchEvent(new Event("input"));
+		});
 
 		// IPC listeners
 		ipcRenderer.on("link", (event, text) => this.getInfo(text));
@@ -1524,22 +1587,11 @@ class YtDownloaderApp {
 
 	// --- Public Methods ---
 
-	/**
-	 * Searches YouTube for the given query and displays the results.
-	 * @param {string} query The search terms.
-	 */
-	async searchYoutube(query) {
-		this._resetUIForNewLink();
-		$(CONSTANTS.DOM_IDS.SEARCH_RESULTS).innerHTML = "";
-
-		const searchLoading =
-			document.getElementById("loadingWrapperSearch") ||
-			$(CONSTANTS.DOM_IDS.LOADING_WRAPPER);
-		if (searchLoading) searchLoading.style.display = "flex";
+	async searchYoutube(query, start, end) {
 		this.activeSearches++;
 
 		try {
-			await this._loadSettings("https://youtube.com");
+			await this._loadSettings("https://youtube.com", false);
 			const {proxy} = this.state.preferences;
 			const args = [
 				"--flat-playlist",
@@ -1554,13 +1606,15 @@ class YtDownloaderApp {
 							this.state.jsRuntimePath,
 						]
 					: []),
+				"--playlist-start", String(start),
 				"--",
-				`ytsearch12:${query}`,
+				`ytsearch${end}:${query}`,
 			];
 
 			await this.waitForYtDlpUpdate($("processingSearch"));
-			const results = await new Promise((resolve, reject) => {
-				const process = this.state.ytDlp.exec(args, {shell: false});
+			const runner = await browserRunner(this.state.ytDlp, "https://www.youtube.com/", this.state.preferences.cookieSource);
+			return await new Promise((resolve, reject) => {
+				const process = runner.exec(args, {shell: false});
 				let stdout = "";
 				let stderr = "";
 
@@ -1578,8 +1632,12 @@ class YtDownloaderApp {
 					stderr += data;
 				});
 
-				process.on("close", () => {
+				process.on("close", (code) => {
 					window.removeEventListener("beforeunload", onBeforeUnload);
+					if (code !== 0 && !stdout.trim()) {
+						reject(new Error(stderr || `yt-dlp exited with code ${code}`));
+						return;
+					}
 					const items = [];
 					if (stdout) {
 						const lines = stdout.split(/\r?\n/);
@@ -1604,95 +1662,9 @@ class YtDownloaderApp {
 					reject(err);
 				});
 			});
-
-			this._renderSearchResults(results);
-		} catch (error) {
-			console.error("Search failed:", error);
-			$(CONSTANTS.DOM_IDS.INCORRECT_MSG).textContent = error.message;
 		} finally {
 			this.activeSearches--;
-			if (searchLoading) searchLoading.style.display = "none";
-			$(CONSTANTS.DOM_IDS.LOADING_WRAPPER).style.display = "none";
-			const pasteBtn = $(CONSTANTS.DOM_IDS.PASTE_URL_BTN);
-			if (pasteBtn) pasteBtn.disabled = false;
 		}
-	}
-
-	/**
-	 * Renders search results list.
-	 * @param {Array} results The list of search results from yt-dlp.
-	 */
-	_renderSearchResults(results) {
-		const container = $(CONSTANTS.DOM_IDS.SEARCH_RESULTS);
-		container.innerHTML = "";
-
-		if (!results || results.length === 0) {
-			const noResults = document.createElement("div");
-			noResults.style.padding = "20px";
-			noResults.textContent = i18n.__("noResultsFound");
-			container.appendChild(noResults);
-			return;
-		}
-
-		results.forEach((item) => {
-			if (!item.url && item.id) {
-				item.url = `https://www.youtube.com/watch?v=${item.id}`;
-			}
-			if (!item.url) return;
-
-			const card = document.createElement("div");
-			card.className = "searchResultItem";
-			card.addEventListener("click", () => {
-				if (window.switchView) {
-					window.switchView("view-home");
-				}
-				this.getInfo(item.url);
-			});
-
-			const thumbWrapper = document.createElement("div");
-			thumbWrapper.className = "searchResultThumbnailWrapper";
-
-			const img = document.createElement("img");
-			img.className = "searchResultThumbnail";
-			let thumbUrl = "../assets/images/icon.png";
-			if (item.thumbnails && item.thumbnails.length > 0) {
-				thumbUrl = item.thumbnails[0].url;
-			} else if (item.thumbnail) {
-				thumbUrl = item.thumbnail;
-			}
-			img.src = thumbUrl;
-			img.onerror = () => {
-				img.src = "../assets/images/icon.png";
-			};
-			thumbWrapper.appendChild(img);
-
-			if (item.duration || item.duration_string) {
-				const durationBadge = document.createElement("span");
-				durationBadge.className = "searchResultDuration";
-				durationBadge.textContent =
-					item.duration_string ||
-					this._formatTime(Math.ceil(item.duration));
-				thumbWrapper.appendChild(durationBadge);
-			}
-
-			card.appendChild(thumbWrapper);
-
-			const info = document.createElement("div");
-			info.className = "searchResultInfo";
-
-			const title = document.createElement("span");
-			title.className = "searchResultTitle";
-			title.textContent = item.title || "No Title";
-			info.appendChild(title);
-
-			const channel = document.createElement("span");
-			channel.className = "searchResultChannel";
-			channel.textContent = item.channel || item.uploader || "";
-			info.appendChild(channel);
-
-			card.appendChild(info);
-			container.appendChild(card);
-		});
 	}
 
 	/**
@@ -1706,8 +1678,9 @@ class YtDownloaderApp {
 		if (pasteBtn) pasteBtn.disabled = true;
 		try {
 			const text = await clipboard.readText();
-			this.getInfo(text, true);
+			await this.getInfo(text, true);
 		} catch (error) {
+			this._showError(error, "", "errorLoad");
 			this.state.isFetchingInfo = false;
 			if (pasteBtn) pasteBtn.disabled = false;
 		}
@@ -1718,13 +1691,18 @@ class YtDownloaderApp {
 	 * @param {string} url The video URL.
 	 * @param {boolean} [isFromPaste=false] Whether the request originated from paste button.
 	 */
-	async getInfo(url, isFromPaste = false) {
+	async getInfo(url, isFromPaste = false, source = null, attempt = null) {
 		const pasteBtn = $(CONSTANTS.DOM_IDS.PASTE_URL_BTN);
-		if (!isFromPaste) {
-			if (pasteBtn && pasteBtn.disabled) return;
-			if (this.state.isFetchingInfo) return;
+		const release = snapshot => {
+			if (snapshot) ipcRenderer.invoke("browser", "mediaRelease", snapshot);
+		};
+		if (!isFromPaste && (pasteBtn?.disabled || this.state.isFetchingInfo)) {
+			release(attempt);
+			return;
 		}
 
+		if (this.pendingMedia?.id !== attempt?.id) release(this.pendingMedia);
+		this.pendingMedia = null;
 		this.state.isFetchingInfo = true;
 		if (pasteBtn) pasteBtn.disabled = true;
 
@@ -1732,9 +1710,9 @@ class YtDownloaderApp {
 		try {
 			safeUrl = this.validateUrl(url);
 		} catch {
-			$(CONSTANTS.DOM_IDS.ERROR_BTN).textContent =
-				i18n.__("errorDetails") + " ◀";
-			this._showError(i18n.__("invalidUrl"), url);
+			release(attempt);
+			showInputError($("homeError"), url);
+			this._updateEmptyStateUI();
 			this.state.isFetchingInfo = false;
 			if (pasteBtn) pasteBtn.disabled = false;
 
@@ -1742,21 +1720,20 @@ class YtDownloaderApp {
 		}
 
 		if (this.isPlaylistUrl(safeUrl)) {
+			release(attempt);
 			this.state.isFetchingInfo = false;
 			if (pasteBtn) pasteBtn.disabled = false;
-			this._redirectToPlaylist(safeUrl);
+			this._redirectToPlaylist(safeUrl, source);
 			return;
 		}
 
-		await this._loadSettings(safeUrl);
-		this._defaultVideoToggle();
-		this._resetUIForNewLink();
-
-		this.state.videoInfo.url = safeUrl;
-
 		try {
+			await this._loadSettings(safeUrl);
+			this._defaultVideoToggle();
+			this._resetUIForNewLink();
+			this.state.videoInfo.url = safeUrl;
 			await this.waitForYtDlpUpdate($("processing"));
-			const metadata = await this._fetchVideoMetadata(safeUrl);
+			const metadata = await this._fetchVideoMetadata(safeUrl, source);
 			console.log("yt-dlp video info fetched:", {
 				id: metadata.id,
 				title: metadata.title,
@@ -1778,6 +1755,8 @@ class YtDownloaderApp {
 
 			this.state.videoInfo = {
 				...this.state.videoInfo,
+				cookieOverride: source,
+				browserAttempt: attempt,
 				id: metadata.id,
 				title: metadata.title,
 				channel: metadata.channel || "",
@@ -1792,11 +1771,11 @@ class YtDownloaderApp {
 				infoJsonFetchedAt: metadata._infoJsonFetchedAt || null,
 			};
 			this.setVideoLength(durationInt);
-			this._populateFormatSelectors(metadata.formats || []);
 			this._populateSubtitles(
 				metadata.subtitles,
 				metadata.automatic_captions,
 			);
+			this._populateFormatSelectors(metadata.formats || []);
 
 			if (this.state.mode === "single" && this.state.isAutoMode) {
 				this.handleDownloadRequest(this.state.batchPreset.type);
@@ -1804,22 +1783,21 @@ class YtDownloaderApp {
 				this._displayInfoPanel();
 			}
 		} catch (error) {
-			console.log(error);
+			console.log(explainError(error).detail);
 			if (
 				error?.message &&
 				(error.message.includes("is a playlist") ||
 					error.message.includes("--flat-playlist"))
 			) {
-				this._redirectToPlaylist(url);
+				release(attempt);
+				this._redirectToPlaylist(url, source);
 				return;
 			}
-			if (
-				error.message.includes("js-runtimes") &&
-				error.message.includes("no such option")
-			) {
-				this._showError(i18n.__("ytDlpUpdateRequired"), url);
+			if (shouldOfferMedia(attempt, explainError(error).key)) {
+				if (!this.openMedia(attempt)) this.pendingMedia = attempt;
 			} else {
-				this._showError(error.message, url);
+				release(attempt);
+				this._showError(error, url);
 			}
 		} finally {
 			this.state.isFetchingInfo = false;
@@ -1860,7 +1838,9 @@ class YtDownloaderApp {
 
 		const downloadJob = {
 			type: type || this.state.batchPreset.type,
+			browserAttempt: this.state.videoInfo.browserAttempt,
 			url: this.state.videoInfo.url,
+			cookieOverride: this.state.videoInfo.cookieOverride,
 			title: this.state.videoInfo.title,
 			channel: this.state.videoInfo.channel,
 			thumbnail: this.state.videoInfo.thumbnail,
@@ -1913,17 +1893,17 @@ class YtDownloaderApp {
 	 * @param {string} url The video URL.
 	 * @returns {Promise<object>} A promise that resolves with the parsed JSON metadata.
 	 */
-	_fetchVideoMetadata(url) {
+	async _fetchVideoMetadata(url, source = null) {
+		const runner = await browserRunner(this.state.ytDlp, url, source || this.state.preferences.cookieSource);
 		return new Promise((resolve, reject) => {
 			const {proxy} = this.state.preferences;
 			const args = [
 				"-j",
 				"--no-playlist",
-				"--no-warnings",
-
+				// stderr can explain missing formats or expired cookies when metadata fails.
 				...(proxy ? ["--proxy", proxy] : []),
 
-				...this._getCookieArgs(),
+				...this._getCookieArgs(source),
 
 				...(this.state.jsRuntimePath
 					? [
@@ -1937,7 +1917,7 @@ class YtDownloaderApp {
 				url,
 			];
 
-			const process = this.state.ytDlp.exec(args, {shell: false});
+			const process = runner.exec(args, {shell: false});
 
 			const onBeforeUnload = () => {
 				if (process && !process.killed) {
@@ -2009,6 +1989,11 @@ class YtDownloaderApp {
 		});
 	}
 
+	_changeDownloadCount(delta) {
+		this.state.currentDownloads = Math.max(0, this.state.currentDownloads + delta);
+		$("downloadCount").textContent = this.state.currentDownloads || "";
+	}
+
 	/**
 	 * Starts the download process for a given job.
 	 * @param {object} job The download job object.
@@ -2016,7 +2001,7 @@ class YtDownloaderApp {
 	 */
 	_startDownload(job, existingId = null) {
 		this._ensureJobCommand(job);
-		this.state.currentDownloads++;
+		this._changeDownloadCount(1);
 		const randomId =
 			existingId || "item_" + Math.random().toString(36).substring(2, 12);
 
@@ -2037,6 +2022,7 @@ class YtDownloaderApp {
 				$(`${randomId}_retryBtn`)?.remove();
 				$(`${randomId}_fill`)?.style.removeProperty("background");
 			}
+			$(randomId)?.querySelector(".mediaRetry")?.remove();
 			const retryPauseBtn = $(`${randomId}_pause`);
 			if (retryPauseBtn) retryPauseBtn.style.display = "";
 			const pauseBtn = $(`${randomId}_pause`);
@@ -2054,6 +2040,12 @@ class YtDownloaderApp {
 		controller.isBatch = !!job.isBatch;
 		this.state.downloadControllers.set(randomId, controller);
 
+		if (job.media) {
+			downloadMedia(job, controller.signal, progress => this._updateProgressUI(randomId, progress))
+				.then(file => this._handleDownloadCompletion(0, randomId, file, job, controller),
+					error => this._handleDownloadError(error, randomId, controller));
+			return;
+		}
 		this._runDownloadProcess(randomId, job, controller);
 	}
 
@@ -2063,13 +2055,13 @@ class YtDownloaderApp {
 	 * @param {object} job The download job configuration and snapshot.
 	 * @param {AbortController} controller Abort controller for cancelling the download process.
 	 */
-	_runDownloadProcess(randomId, job, controller) {
+	async _runDownloadProcess(randomId, job, controller, retryArgs = null) {
 		this._ensureJobCommand(job);
-		let downloadArgs = job.downloadArgs;
+		let downloadArgs = retryArgs || job.downloadArgs;
 		let tempFilePath = job.tempFilePath;
 
-		if (job._forceLiveUrl || !downloadArgs) {
-			const prep = this._prepareDownloadArgs(job);
+		if (!retryArgs && (job._forceLiveUrl || job.artworkFallback || !downloadArgs)) {
+			const prep = this._prepareDownloadArgs(job, job.artworkFallback);
 			downloadArgs = prep.downloadArgs;
 			tempFilePath = prep.tempFilePath;
 			job.downloadArgs = downloadArgs;
@@ -2077,17 +2069,37 @@ class YtDownloaderApp {
 			job.command = this._formatYtDlpCommand(downloadArgs, job.url);
 		}
 
+		let runner = this.state.ytDlp;
+		if (job.cookieSource === "builtin" || job.cookieSource === "file") {
+			try {
+				runner = await browserRunner(runner, job.url, job.cookieSource);
+			} catch (error) {
+				this._handleDownloadError(error, randomId, controller);
+				return;
+			}
+		}
 		let didRetain = false;
 		if (job.usingInfoJson && !job._forceLiveUrl) {
 			this._retainInfoJson(job.infoJsonPath);
 			didRetain = true;
 		}
 
-		const downloadProcess = this.state.ytDlp.exec(
-			downloadArgs,
-			{shell: false},
-			bridgeAbortSignal(controller.signal),
+		const replay = job.artworkAttempt?.replay();
+		const { proc: downloadProcess, finishSingle, attempt } = startMediaDownload(
+			runner, downloadArgs, controller.signal, replay,
 		);
+		// An unverified artwork failure must not fall through to an unfiltered URL.
+		const canRetryLive = () => replay || !attempt || attempt.recovered();
+		const recoverArtwork = async () => {
+			const retry = await finishSingle(!controller.isPaused, job.customArgCount);
+			if (!retry) return false;
+			job.artworkAttempt = attempt;
+			job.artworkFallback = attempt.retryOptions();
+			job.artworkDiagnostics = diagnostics;
+			this._runDownloadProcess(randomId, job, controller, retry);
+			if (didRetain) this._releaseInfoJson(job.infoJsonPath);
+			return true;
+		};
 		controller.downloadProcess = downloadProcess;
 
 		const onBeforeUnload = () => {
@@ -2172,10 +2184,12 @@ class YtDownloaderApp {
 			}
 		}
 
+		let diagnostics = "";
 		let lastFfmpegSpeed = "";
 		downloadProcess.ytDlpProcess.stderr?.on?.("data", (data) => {
 			if (controller?.isPaused || controller?.signal?.aborted) return;
 			const dataStr = data.toString();
+			diagnostics = (diagnostics + dataStr).slice(-16000);
 
 			if (isTrimJob) {
 				const timeMatches = [
@@ -2227,8 +2241,9 @@ class YtDownloaderApp {
 				const el = $(`${randomId}_status`) || $(`${randomId}_prog`);
 				if (el) el.textContent = i18n.__("downloading");
 			})
-			.once("close", (code) => {
+			.once("close", async (code) => {
 				window.removeEventListener("beforeunload", onBeforeUnload);
+				if (code !== 0 && await recoverArtwork()) return;
 				if (existsSync(tempFilePath)) {
 					try {
 						const fileContent = readFileSync(
@@ -2262,6 +2277,7 @@ class YtDownloaderApp {
 					code !== 0 &&
 					didRetain &&
 					!job._forceLiveUrl &&
+					canRetryLive() &&
 					!controller.signal.aborted
 				) {
 					console.warn(
@@ -2276,6 +2292,13 @@ class YtDownloaderApp {
 					return;
 				}
 
+				if (code === 0 && replay) {
+					actualFilePath = replay.confirmedPath();
+					if (!actualFilePath) {
+						code = 1;
+						diagnostics = job.artworkDiagnostics || diagnostics;
+					}
+				}
 				if (didRetain) {
 					this._releaseInfoJson(job.infoJsonPath);
 					didRetain = false;
@@ -2286,10 +2309,12 @@ class YtDownloaderApp {
 					actualFilePath,
 					job,
 					controller,
+					diagnostics,
 				);
 			})
-			.once("error", (error) => {
+			.once("error", async (error) => {
 				window.removeEventListener("beforeunload", onBeforeUnload);
+				if (await recoverArtwork()) return;
 				if (existsSync(tempFilePath)) {
 					try {
 						unlinkSync(tempFilePath);
@@ -2303,10 +2328,7 @@ class YtDownloaderApp {
 					const wasActive =
 						this.state.downloadControllers.delete(randomId);
 					if (wasActive) {
-						this.state.currentDownloads = Math.max(
-							0,
-							this.state.currentDownloads - 1,
-						);
+						this._changeDownloadCount(-1);
 						this._processQueue();
 					}
 					return;
@@ -2315,6 +2337,7 @@ class YtDownloaderApp {
 				if (
 					didRetain &&
 					!job._forceLiveUrl &&
+					canRetryLive() &&
 					!controller.signal.aborted
 				) {
 					console.warn(
@@ -2477,6 +2500,7 @@ class YtDownloaderApp {
 	 * @returns {object} The job with downloadArgs, tempFilePath, and command populated.
 	 */
 	_ensureJobCommand(job) {
+		if (job.media) return;
 		if (!job.command || !job.downloadArgs) {
 			try {
 				const {downloadArgs, tempFilePath} = this._prepareDownloadArgs(job);
@@ -2510,6 +2534,11 @@ class YtDownloaderApp {
 		return Array.from(this.state.activeJobs.values()).some((j) =>
 			this._isChapterJob(j),
 		);
+	}
+
+	_loadDownloadLimit() {
+		const limit = Number(localStorage.getItem(CONSTANTS.LOCAL_STORAGE_KEYS.MAX_DOWNLOADS));
+		this.state.maxActiveDownloads = limit >= 1 ? limit : 5;
 	}
 
 	_canStartDownload() {
@@ -2568,9 +2597,10 @@ class YtDownloaderApp {
 	/**
 	 * Prepares the command-line arguments for yt-dlp based on the download job.
 	 * @param {object} job The download job object.
+	 * @param {string[]} [artworkFallback] Preserve artwork recovery on live URL fallback.
 	 * @returns {{downloadArgs: string[], tempFilePath: string}}
 	 */
-	_prepareDownloadArgs(job) {
+	_prepareDownloadArgs(job, artworkFallback = null) {
 		const type = job.type || "video";
 		const url = job.url || "";
 		const options = job.options || {};
@@ -2583,14 +2613,7 @@ class YtDownloaderApp {
 			audioOutputTemplate = "%(title)s.%(ext)s",
 			concurrentFragments = 1,
 			videoCodec = "avc1",
-			embedThumbnail = true,
 		} = this.state.preferences || {};
-
-		const shouldEmbedThumbnail =
-			embedThumbnail &&
-			localStorage.getItem(
-				CONSTANTS.LOCAL_STORAGE_KEYS.EMBED_THUMBNAIL,
-			) !== "false";
 
 		let format_id, ext, audioForVideoFormat_id, audioFormat;
 
@@ -2598,6 +2621,7 @@ class YtDownloaderApp {
 
 		const outputArgs = ["-P", this.state.downloadDir, "-o", template];
 
+		job.cookieSource = job.cookieOverride || this.state.preferences.cookieSource;
 		const baseArgs = [
 			"--no-playlist",
 			"--no-mtime",
@@ -2606,7 +2630,7 @@ class YtDownloaderApp {
 				? ["--concurrent-fragments", String(concurrentFragments)]
 				: []),
 
-			...this._getCookieArgs(),
+			...this._getCookieArgs(job.cookieOverride),
 
 			...(proxy ? ["--proxy", proxy] : []),
 
@@ -2621,7 +2645,7 @@ class YtDownloaderApp {
 		let downloadArgs = [];
 
 		if (job.isBatch || job.isAuto) {
-			const isCompat = Boolean(uiSnapshot?.compatibleMode);
+			const isCompat = type === "video" && Boolean(uiSnapshot?.compatibleMode);
 			const presetQuality =
 				job.presetQuality || uiSnapshot.videoFormat || "1080";
 			const presetFormat =
@@ -2630,10 +2654,7 @@ class YtDownloaderApp {
 					: job.presetFormat ||
 					  uiSnapshot.audioFormat ||
 					  (type === "video" ? "mp4" : "mp3");
-			const isYouTube =
-				url &&
-				(url.includes("youtube.com/") || url.includes("youtu.be/"));
-			const canEmbedThumb = shouldEmbedThumbnail && platform() !== "darwin";
+			ext = presetFormat;
 
 			if (type === "video") {
 				template = videoOutputTemplate;
@@ -2669,10 +2690,6 @@ class YtDownloaderApp {
 				}
 
 				baseArgs.unshift("--embed-metadata");
-				if (presetFormat === "mp4" && isYouTube && canEmbedThumb) {
-					baseArgs.unshift("--embed-thumbnail");
-				}
-
 				const batchOutputArgs = [
 					"-P",
 					this.state.downloadDir,
@@ -2690,14 +2707,6 @@ class YtDownloaderApp {
 					template,
 				];
 				baseArgs.unshift("--embed-metadata");
-				if (
-					(presetFormat === "mp3" ||
-						(presetFormat === "m4a" && isYouTube)) &&
-					canEmbedThumb
-				) {
-					baseArgs.unshift("--embed-thumbnail");
-				}
-
 				downloadArgs = [
 					"-x",
 					"--audio-format",
@@ -2716,7 +2725,10 @@ class YtDownloaderApp {
 					uiSnapshot.audioForVideoFormat.split("|");
 				format_id = videoFid;
 				audioForVideoFormat_id = audioFid;
-				const finalAudioExt = audioExt === "webm" ? "opus" : audioExt;
+				const hasIntegratedAudio = videoAudioFlag === "hasAudio";
+				const finalAudioExt = hasIntegratedAudio || audioFid === "none"
+					? ""
+					: audioExt === "webm" ? "opus" : audioExt;
 				ext = videoExt;
 				if (videoExt === "mp4" && finalAudioExt === "opus") {
 					if (videoCodec?.includes("avc")) ext = "mkv";
@@ -2727,14 +2739,12 @@ class YtDownloaderApp {
 				) {
 					ext = "mkv";
 				}
-				const hasIntegratedAudio = videoAudioFlag === "hasAudio";
 				audioFormat =
 					hasIntegratedAudio || audioForVideoFormat_id === "none"
 						? ""
 						: `+${audioForVideoFormat_id}`;
 			} else if (type === "audio") {
 				[format_id, ext] = uiSnapshot.audioFormat.split("|");
-				ext = ext === "webm" ? "opus" : ext;
 
 				template = audioOutputTemplate;
 			} else {
@@ -2778,18 +2788,6 @@ class YtDownloaderApp {
 				"-o",
 				template,
 			];
-
-			if (shouldEmbedThumbnail) {
-				if (type === "audio") {
-					if (ext === "m4a" || ext === "mp3" || ext === "mp4") {
-						baseArgs.unshift("--embed-thumbnail");
-					}
-				} else if (type === "extract") {
-					if (ext === "mp3" || ext === "m4a") {
-						baseArgs.unshift("--embed-thumbnail");
-					}
-				}
-			}
 
 			if (type === "extract") {
 				downloadArgs = [
@@ -2866,10 +2864,13 @@ class YtDownloaderApp {
 			job.customArgs !== undefined
 				? job.customArgs
 				: this._getCustomArgs();
-		if (customArgsString) {
-			const customArgs = parseCustomArgs(customArgsString);
-			downloadArgs.push(...customArgs);
-		}
+		const customArgs = customArgsString ? parseCustomArgs(customArgsString) : [];
+		// Let yt-dlp parse custom overrides after the default. Only recovery
+		// takes precedence over custom options, without inspecting their values.
+		job.customArgCount = customArgs.length;
+		if (type !== "subtitles" && !artworkFallback) downloadArgs.push(...thumbnailArgs(ext));
+		downloadArgs.push(...customArgs);
+		if (artworkFallback) downloadArgs.push(...artworkFallback);
 
 		const randomId = "item_" + Math.random().toString(36).substring(2, 12);
 
@@ -2918,13 +2919,10 @@ class YtDownloaderApp {
 	/**
 	 * Handles the completion of a download process.
 	 */
-	_handleDownloadCompletion(code, randomId, actualFilePath, job, controller) {
+	_handleDownloadCompletion(code, randomId, actualFilePath, job, controller, diagnostics = "") {
 		const wasActive = this.state.downloadControllers.delete(randomId);
 		if (wasActive) {
-			this.state.currentDownloads = Math.max(
-				0,
-				this.state.currentDownloads - 1,
-			);
+			this._changeDownloadCount(-1);
 		}
 
 		if (controller?.isPaused) {
@@ -2940,6 +2938,7 @@ class YtDownloaderApp {
 		}
 
 		if (code === 0) {
+			if (job.browserAttempt) ipcRenderer.invoke("browser", "mediaRelease", job.browserAttempt);
 			this.state.activeJobs.delete(randomId);
 			this.state.pausedJobs.delete(randomId);
 			this._showDownloadSuccessUI(randomId, actualFilePath, job);
@@ -2947,7 +2946,7 @@ class YtDownloaderApp {
 			this._updateClearAllButton();
 		} else if (code !== null) {
 			this._handleDownloadError(
-				new Error(`Download process exited with code ${code}.`),
+				new Error(diagnostics.trim() || `Download process exited with code ${code}.`),
 				randomId,
 				controller,
 				wasActive,
@@ -2974,10 +2973,7 @@ class YtDownloaderApp {
 		const removedController = this.state.downloadControllers.delete(randomId);
 		const isActive = wasActive || removedController;
 		if (removedController) {
-			this.state.currentDownloads = Math.max(
-				0,
-				this.state.currentDownloads - 1,
-			);
+			this._changeDownloadCount(-1);
 		}
 
 		if (controller?.isPaused) {
@@ -2987,7 +2983,7 @@ class YtDownloaderApp {
 
 		if (
 			error.name === "AbortError" ||
-			error.message?.includes("AbortError") ||
+			error.code === "ABORT_ERR" ||
 			controller?.signal?.aborted
 		) {
 			console.log(`Download ${randomId} was aborted.`);
@@ -3009,12 +3005,38 @@ class YtDownloaderApp {
 		const statusEl = $(`${randomId}_status`) || $(`${randomId}_prog`);
 		const fillEl = $(`${randomId}_fill`);
 		const speedEl = $(`${randomId}_speed`);
-		const itemTitle = $(`${randomId}_title`)?.textContent || "Video";
-		const errorMessage = error?.message || String(error || "Unknown error");
+		const itemTitle = $(`${randomId}_title`)?.textContent || i18n.__("video");
+		const mediaError = failedJob?.media && explainMediaError(error);
+		const { title, detail: errorMessage, key } = mediaError || explainError(error);
+		const attempt = failedJob?.browserAttempt;
+		const fallback = shouldOfferMedia(attempt, key);
+		if (fallback && this.openMedia(attempt)) {
+			delete failedJob.browserAttempt;
+		} else if (attempt && (fallback || key === "errorInterrupted")) {
+			const action = document.createElement("button");
+			action.className = "errMetaBtn mediaRetry";
+			action.textContent = i18n.__("detectedMedia");
+			action.dataset.mediaAttempt = attempt.id;
+			const checkAvailable = async () => {
+				action.disabled = true;
+				const available = await ipcRenderer.invoke("browser", "mediaAvailable", attempt).catch(() => false);
+				if (!available) action.remove();
+				action.disabled = false;
+				return available && action.isConnected;
+			};
+			action.onclick = async () => {
+				if (!await checkAvailable() || !this.openMedia(attempt)) return;
+				action.remove();
+				delete failedJob.browserAttempt;
+			};
+			$(randomId)?.querySelector(".itemMetaRight")?.prepend(action);
+			// A long yt-dlp download may already have outlived its snapshot.
+			void checkAvailable();
+		}
 
 		if (statusEl) {
-			statusEl.textContent = i18n.__("errorClickForDetails");
-			statusEl.title = i18n.__("errorDetails") || "Error Details";
+			statusEl.textContent = title;
+			statusEl.title = i18n.__("errorDetails");
 			statusEl.classList.add("status-error");
 			statusEl.setAttribute("role", "button");
 			statusEl.setAttribute("tabindex", "0");
@@ -3067,13 +3089,30 @@ class YtDownloaderApp {
 			}
 		}
 		if (retryBtn && failedJob) {
-			retryBtn.onclick = () => {
+			if (failedJob.media) retryBtn.dataset.mediaAttempt = failedJob.media.id;
+			retryBtn.onclick = async () => {
+				if (retryBtn.disabled) return;
+				retryBtn.disabled = true;
+				if (failedJob.media && !this._canStartDownload()) {
+					try {
+						const result = await ipcRenderer.invoke("browser", "mediaPin", failedJob.media);
+						if (result?.error) {
+							retryBtn.remove();
+							return;
+						}
+					} catch {
+						retryBtn.disabled = false;
+						return;
+					}
+					if (!retryBtn.isConnected || $(randomId)?.classList.contains("item-fade-out")) {
+						ipcRenderer.invoke("browser", "mediaRelease", failedJob.media);
+						return;
+					}
+				}
+				$(randomId)?.querySelector(".mediaRetry")?.remove();
 				this.state.downloadedItems.delete(randomId);
 				this._updateClearAllButton();
-				if (
-					this._canStartDownload() &&
-					!(this._isChapterJob(failedJob) && this._hasActiveChapterJob())
-				) {
+				if (this._canStartDownload() && !(this._isChapterJob(failedJob) && this._hasActiveChapterJob())) {
 					this._startDownload(failedJob, randomId);
 				} else {
 					if (statusEl) {
@@ -3213,11 +3252,12 @@ class YtDownloaderApp {
 				} catch (_) {}
 			}
 		}
-		this._hideInfoPanel();
+		this._hideInfoPanel(true);
 		$(CONSTANTS.DOM_IDS.LOADING_WRAPPER).style.display = "flex";
 		this._clearError();
 		const customArgsHome = $("customArgsInputHome");
 		if (customArgsHome) customArgsHome.value = "";
+		$("homeCustomOptions").open = false;
 		$(CONSTANTS.DOM_IDS.VIDEO_FORMAT_SELECT).innerHTML = "";
 		$(CONSTANTS.DOM_IDS.AUDIO_FORMAT_SELECT).innerHTML = "";
 		const noAudioTxt = i18n.__("noAudio");
@@ -3260,21 +3300,13 @@ class YtDownloaderApp {
 	 * @param {Array} formats The formats array from yt-dlp metadata.
 	 */
 	_populateFormatSelectors(formats) {
-		const videoSelectId = CONSTANTS.DOM_IDS.VIDEO_FORMAT_SELECT;
-		const audioSelectId = CONSTANTS.DOM_IDS.AUDIO_FORMAT_SELECT;
-		const audioForVideoSelectId =
-			CONSTANTS.DOM_IDS.AUDIO_FOR_VIDEO_FORMAT_SELECT;
-
+		const sizes = new Map();
+		const formatter = new Intl.NumberFormat(navigator.language, {
+			style: "unit", unit: "megabyte", maximumFractionDigits: 1,
+		});
+		const formatSize = mb => formatter.format(mb >= 10 ? Math.round(mb) : mb);
 		const {videoQuality, videoCodec, showMoreFormats} =
 			this.state.preferences;
-
-		const videoContainer = $(CONSTANTS.DOM_IDS.VIDEO_FORMAT_SELECT_CONTAINER);
-		if (videoContainer) {
-			videoContainer.classList.toggle(
-				"extended-format-select",
-				Boolean(showMoreFormats),
-			);
-		}
 
 		let bestMatchHeight = 0;
 
@@ -3328,6 +3360,7 @@ class YtDownloaderApp {
 		// Separate audio formats
 		const audioOnlyFormats = formats.filter(
 			(f) =>
+				(showMoreFormats || f.ext !== "webm") &&
 				formatHasAudio(f) &&
 				(f.vcodec === "none" || f.video_ext === "none"),
 		);
@@ -3415,7 +3448,6 @@ class YtDownloaderApp {
 		});
 
 		let isAVideoSelected = false;
-		let selectedVideoHasAudio = false;
 
 		const videoOptions = [];
 		const audioOptions = [];
@@ -3430,13 +3462,14 @@ class YtDownloaderApp {
 				sizeInMB = format.filesize_approx / 1000000;
 				isApprox = true;
 			} else if (this.state.videoInfo.duration && format.tbr) {
-				sizeInMB = (this.state.videoInfo.duration * format.tbr) / 8192;
+				sizeInMB = (this.state.videoInfo.duration * format.tbr) / 8000;
 				isApprox = true;
 			}
 
+			sizes.set(String(format.format_id), sizeInMB);
 			const displaySize = sizeInMB
-				? `${isApprox ? "~" : ""}${sizeInMB.toFixed(2)} MB`
-				: i18n.__("unknownSize");
+				? `${isApprox ? "~" : ""}${formatSize(sizeInMB)}`
+				: "—";
 
 			if (format.video_ext !== "none" && format.vcodec !== "none") {
 				if (
@@ -3456,17 +3489,20 @@ class YtDownloaderApp {
 				) {
 					isSelected = true;
 					isAVideoSelected = true;
-					selectedVideoHasAudio = hasAudio;
 				}
 
-				const quality = `${format.height || "???"}p${format.fps === 60 ? "60" : ""}`;
+				const quality = [
+					format.height ? Number(format.height) + "p" : i18n.__("video"),
+					Number(format.fps) > 0 && Math.round(format.fps) + " fps",
+					format.dynamic_range,
+				].filter(Boolean).join(" · ");
 				const vcodecText = formatVideoCodec(format.vcodec);
 
 				let audioMarkup = `<div class="audio-placeholder"></div>`;
 				if (hasAudio) {
 					const langName = getLanguageName(format.language);
 					const langSpan = langName
-						? `<span class="lang-text">${langName}</span>`
+						? `<span class="lang-text">${escapeHtml(langName)}</span>`
 						: "";
 
 					if (langName) {
@@ -3488,9 +3524,7 @@ class YtDownloaderApp {
 
 				const bitrateText = formatBitrate(format.vbr || format.tbr);
 
-				const codecHtml = showMoreFormats
-					? `<span class="codec-text">${vcodecText}</span>`
-					: "";
+				const codecHtml = `<span class="codec-text">${escapeHtml(vcodecText)}</span>`;
 
 				const bitrateHtml = showMoreFormats
 					? `<span class="bitrate-text">${bitrateText}</span>`
@@ -3508,8 +3542,8 @@ class YtDownloaderApp {
 
 				const htmlContent = `
                 <div class="modern-option-row ${gridClass}">
-                    <span class="main-text">${quality}</span>
-                    <span class="badge badge-format">${format.ext}</span>
+                    <span class="main-text">${escapeHtml(quality)}${isSelected ? `<small class="format-recommendation">${escapeHtml(i18n.__("qualityBalancedDesc"))}</small>` : ""}</span>
+                    <span class="badge badge-format">${escapeHtml(format.ext)}</span>
                     ${codecHtml}
                     ${bitrateHtml}
                     <span class="size-text">${displaySize}</span>
@@ -3533,9 +3567,13 @@ class YtDownloaderApp {
 
 				const audioExt = format.ext === "webm" ? "opus" : format.ext;
 
-				const formatNote = format.format_note
-					? format.format_note
-					: i18n.__("unknownQuality");
+				const note = /^default, high$/i.test(format.format_note)
+					? i18n.__("qualityHigh")
+					: format.format_note;
+				const language = getLanguageName(format.language);
+				const formatNote = language && note?.toLowerCase().startsWith(language.toLowerCase())
+					? note
+					: [language, note].filter(Boolean).join(" · ") || i18n.__("unknownQuality");
 
 				const isStandaloneSelected =
 					bestStandaloneAudio &&
@@ -3544,32 +3582,27 @@ class YtDownloaderApp {
 				// HTML for Audio Grid
 				const htmlContent = `
                 <div class="modern-option-row audio-grid">
-                    <span class="main-text">${formatNote}</span>
-                    <span class="badge badge-format">${audioExt}</span>
+                    <span class="main-text">${escapeHtml(formatNote)}</span>
+                    <span class="badge badge-format">${escapeHtml(audioExt)}</span>
                     <span class="size-text">${displaySize}</span>
                 </div>
             `;
 
 				audioOptions.push({
 					text: `${formatNote} ${audioExt} ${displaySize}`,
-					value: `${format.format_id}|${audioExt}`,
+					value: `${format.format_id}|${format.ext}`,
 					selected: Boolean(isStandaloneSelected),
 					html: htmlContent,
 				});
 			}
 		});
 
-		const hasAudioTrack = formats.some(
-			(f) =>
-				formatHasAudio(f) &&
-				(f.vcodec === "none" || f.video_ext === "none"),
-		);
-
-		const audioSection = $(CONSTANTS.DOM_IDS.AUDIO_PRESENT_SECTION);
-
-		if (audioSection) {
-			audioSection.style.display = hasAudioTrack ? "block" : "none";
-		}
+		const hasAudioTrack = audioOptions.length > 0;
+		$(CONSTANTS.DOM_IDS.AUDIO_PRESENT_SECTION).hidden = !hasAudioTrack;
+		$("audioDownload").hidden = !hasAudioTrack;
+		$("videoDownload").hidden = !videoOptions.length;
+		$("videoToggle").hidden = !videoOptions.length;
+		if (!videoOptions.length) selectAudio(false);
 
 		const videoSelectEl = $(CONSTANTS.DOM_IDS.VIDEO_FORMAT_SELECT);
 		const audioSelectEl = $(CONSTANTS.DOM_IDS.AUDIO_FORMAT_SELECT);
@@ -3607,6 +3640,9 @@ class YtDownloaderApp {
 					},
 				},
 			});
+			const label = domElement.labels[0];
+			const control = domElement.parentElement.querySelector(".ss-main");
+			if (label && control) control.setAttribute("aria-label", label.textContent);
 		};
 
 		if (videoOptions.length > 0) {
@@ -3623,7 +3659,7 @@ class YtDownloaderApp {
 				opt.value.startsWith(`${bestAudioForVideo.format_id}|`);
 			return {
 				...opt,
-				selected: !selectedVideoHasAudio && Boolean(isMatch),
+				selected: Boolean(isMatch),
 			};
 		});
 
@@ -3632,7 +3668,7 @@ class YtDownloaderApp {
 		audioForVideoOptions.push({
 			text: noAudioTxt,
 			value: "none|none",
-			selected: Boolean(selectedVideoHasAudio || !bestAudioForVideo),
+			selected: !bestAudioForVideo,
 			html: `
         <div class="modern-option-row audio-grid">
             <span class="main-text">${noAudioTxt}</span>
@@ -3641,6 +3677,53 @@ class YtDownloaderApp {
 		});
 
 		mountSlimSelect(audioForVideoSelectEl, audioForVideoOptions);
+
+		const updateSummary = () => {
+			const audioOnly = $("audioToggle").querySelector("button").ariaPressed === "true";
+			const [videoId, , , , audioFlag] = videoSelectEl.value.split("|");
+			const integrated = audioFlag === "hasAudio";
+			$("audioForVideo").hidden = integrated || !hasAudioTrack;
+			const trackId = audioForVideoSelectEl.value.split("|")[0];
+			const separate = !integrated && hasAudioTrack && trackId !== "none";
+			const audioId = audioOnly ? audioSelectEl.value.split("|")[0] : trackId;
+			const videoButton = $("videoToggle").querySelector("button");
+			const videoLabel = integrated || separate ? "videoWithAudio" : "video";
+			videoButton.dataset.translate = videoLabel;
+			videoButton.textContent = i18n.__(videoLabel);
+			const videoSize = sizes.get(videoId);
+			const audioSize = sizes.get(audioId);
+			const range = $("min-slider").valueAsNumber > 0 ||
+				$("max-slider").valueAsNumber < Number($("max-slider").max);
+			const compatible = $("compatibleModeChecked").checked;
+			const output = $("homeOutputFormatSelect").value !== "auto" && !compatible;
+			const configured = Boolean($("customArgsInputHome").value.trim());
+			const common = [$("quitChecked").checked, $("subChecked").checked, range, configured].filter(Boolean).length;
+			const enabled = common + Number(!audioOnly && (compatible || output));
+			const subtitlesSelection = $("subLanguageSelect").selectedOptions[0];
+			const changedSubtitles = (subtitlesSelection && !subtitlesSelection.defaultSelected)
+				|| $("subFormatSelect").value !== "srt";
+			$("homeArgsConfigured").hidden = !configured;
+			$("resetHomeOptions").hidden = !(enabled || changedSubtitles);
+			for (const count of document.querySelectorAll("#hidden .option-count")) {
+				count.textContent = enabled ? String(enabled) : "";
+			}
+			let estimate = "";
+			if (!range && !this.state.videoInfo.is_live) {
+				const total = audioOnly ? audioSize : videoSize + (separate ? audioSize : 0);
+				if (!audioOnly && separate && (!audioSize || !videoSize)) {
+					const part = mb => mb ? "≈ " + formatSize(mb) : "—";
+					estimate = i18n.__("video") + " " + part(videoSize)
+						+ " · " + i18n.__("audio") + " " + part(audioSize);
+				} else if (total && (!audioOnly || hasAudioTrack)) {
+					estimate = i18n.__("totalSize") + " ≈ " + formatSize(total);
+				}
+			}
+			$("downloadEstimate").textContent = estimate;
+		};
+		$("hidden").onchange = updateSummary;
+		$("advanced").oninput = updateSummary;
+		$("btnContainer").onclick = updateSummary;
+		updateSummary();
 	}
 
 	/**
@@ -3648,21 +3731,49 @@ class YtDownloaderApp {
 	 */
 	_displayInfoPanel() {
 		const info = this.state.videoInfo;
-		const titleContainer = $(CONSTANTS.DOM_IDS.TITLE_CONTAINER);
-
-		titleContainer.innerHTML = ""; // Clear previous content
-		titleContainer.append(
-			Object.assign(document.createElement("b"), {
-				textContent: i18n.__("title") + ": ",
-			}),
-			Object.assign(document.createElement("input"), {
-				className: "title",
-				id: CONSTANTS.DOM_IDS.TITLE_INPUT,
-				type: "text",
-				value: `${info.title}`,
-				onchange: (e) => (this.state.videoInfo.title = e.target.value),
-			}),
-		);
+		const title = $(CONSTANTS.DOM_IDS.TITLE_INPUT);
+		const editTitle = $("editMediaTitle");
+		const heading = editTitle.querySelector("span");
+		const editor = $("titleEditor");
+		const apply = $("applyTitle");
+		const finishEditing = (save, restoreFocus = true) => {
+			if (save) info.title = title.value.replace(/[\r\n]+/g, " ").trim() || info.title;
+			heading.textContent = editTitle.title = title.value = info.title;
+			editTitle.hidden = false;
+			editor.hidden = true;
+			if (restoreFocus) editTitle.focus();
+		};
+		finishEditing(false, false);
+		editTitle.onclick = () => {
+			editTitle.hidden = true;
+			editor.hidden = false;
+			apply.disabled = false;
+			title.focus();
+			title.select();
+		};
+		title.oninput = () => { apply.disabled = !title.value.trim(); };
+		apply.onclick = () => finishEditing(true);
+		$("cancelTitle").onclick = () => finishEditing(false);
+		editor.onkeydown = event => {
+			if (event.isComposing) return;
+			if (event.key === "Escape" || (event.key === "Enter" && event.target === title)) {
+				event.preventDefault();
+				event.stopPropagation();
+				if (event.key === "Escape" || !apply.disabled) finishEditing(event.key === "Enter");
+			}
+		};
+		editor.onfocusout = event => {
+			if (!editor.hidden && !editor.contains(event.relatedTarget)) finishEditing(true, false);
+		};
+		const image = $("previewImage");
+		image.hidden = true;
+		image.onload = () => { image.hidden = false; };
+		image.onerror = () => { image.hidden = true; };
+		if (info.thumbnail && this._isSafeWebUrl(info.thumbnail)) image.src = info.thumbnail;
+		else image.removeAttribute("src");
+		$("previewMeta").textContent = [
+			info.channel, info.extractor_key, info.duration && formatTime(info.duration),
+		].filter(Boolean).join(" · ");
 
 		document
 			.querySelectorAll(CONSTANTS.DOM_IDS.URL_INPUTS)
@@ -3848,6 +3959,7 @@ class YtDownloaderApp {
 			const chapterJob = {
 				type,
 				url: this.state.videoInfo.url,
+				cookieOverride: this.state.videoInfo.cookieOverride,
 				title: `${this.state.videoInfo.title} - ${chapterTitle}`,
 				chapterTitle,
 				chapterIndex: chapterNum,
@@ -3898,6 +4010,7 @@ class YtDownloaderApp {
 	 */
 	_populateSubtitles(subtitles = {}, autoCaptions = {}) {
 		const subSelect = $(CONSTANTS.DOM_IDS.SUB_LANGUAGE_SELECT);
+		const subFormat = $(CONSTANTS.DOM_IDS.SUB_FORMAT_SELECT);
 		const subBtn = $(CONSTANTS.DOM_IDS.DOWNLOAD_SUBTITLES_BTN);
 		const subBadge = $(CONSTANTS.DOM_IDS.SUBTITLES_BADGE);
 		const subChecked = $(CONSTANTS.DOM_IDS.SUB_CHECKED);
@@ -3911,13 +4024,15 @@ class YtDownloaderApp {
 		const manualKeys = Object.keys(subs);
 		const autoKeys = Object.keys(autos);
 		const allKeys = Array.from(new Set([...manualKeys, ...autoKeys]));
+		subFormat.disabled = allKeys.length === 0;
 
 		if (allKeys.length === 0) {
 			const opt = document.createElement("option");
 			opt.value = "";
 			opt.disabled = true;
 			opt.selected = true;
-			opt.textContent = i18n?.__("none") || "No subtitles available";
+			opt.defaultSelected = true;
+			opt.textContent = i18n.__("noSubtitlesAvailable");
 			subSelect.appendChild(opt);
 			subSelect.disabled = true;
 			if (subBtn) subBtn.disabled = true;
@@ -3936,9 +4051,8 @@ class YtDownloaderApp {
 		if (subBtn) subBtn.disabled = false;
 		if (subChecked) subChecked.disabled = false;
 		if (subBadge) {
-			subBadge.textContent = String(
-				manualKeys.length > 0 ? manualKeys.length : allKeys.length,
-			);
+			subBadge.textContent = i18n.__("subtitleLanguageCount")
+				.replace("{count}", allKeys.length.toLocaleString());
 			subBadge.style.display = "inline-block";
 		}
 
@@ -3954,7 +4068,7 @@ class YtDownloaderApp {
 				(autos[key] && autos[key][0]?.name) ||
 				"";
 
-			let label = rawName;
+			let label = rawName.endsWith(` - ${key}`) ? rawName.slice(0, -key.length - 3) : rawName;
 			if (!label) {
 				try {
 					label = displayNames ? displayNames.of(key) : key;
@@ -4006,6 +4120,7 @@ class YtDownloaderApp {
 		} else if (options[0]) {
 			subSelect.value = options[0].key;
 		}
+		subSelect.selectedOptions[0].defaultSelected = true;
 	}
 
 	/**
@@ -4023,6 +4138,7 @@ class YtDownloaderApp {
 		const downloadJob = {
 			type: "subtitles",
 			url: this.state.videoInfo.url,
+			cookieOverride: this.state.videoInfo.cookieOverride,
 			title: this.state.videoInfo.title,
 			channel: this.state.videoInfo.channel,
 			thumbnail: this.state.videoInfo.thumbnail,
@@ -4060,7 +4176,7 @@ class YtDownloaderApp {
 		const bin = this.state.ytDlpPath || "yt-dlp";
 		const binFormatted = bin.includes(" ") ? `"${bin}"` : bin;
 
-		const cleanArgs = [];
+		const cleanArgs = ["--ignore-config"];
 		for (let i = 0; i < args.length; i++) {
 			const arg = args[i];
 			if (arg === "--print-to-file") {
@@ -4186,23 +4302,24 @@ class YtDownloaderApp {
 	 */
 	_showErrorModal(title, errorMessage) {
 		const existingModal = document.getElementById("errModalBackdrop");
-		if (existingModal) existingModal.remove();
+		if (existingModal) return;
 
-		const safeTitle = escapeHtml(title || "Download Error");
-		const safeErr = escapeHtml(errorMessage || "Unknown error occurred.");
+		const summary = explainError(errorMessage);
+		const safeTitle = escapeHtml(title);
+		const safeErr = escapeHtml(summary.detail);
 		const modalHTML = `
-            <div id="errModalBackdrop" class="cmd-modal-backdrop">
-                <div class="cmd-modal-dialog" role="dialog" aria-modal="true" aria-labelledby="errModalTitle">
+			<dialog id="errModalBackdrop" class="cmd-modal-backdrop" aria-labelledby="errModalTitle">
+				<div class="cmd-modal-dialog">
                     <div class="cmd-modal-header">
-                        <div class="cmd-modal-title" id="errModalTitle" style="color: var(--redBtn, #ef4444);">
+						<div class="cmd-modal-title" id="errModalTitle">
                             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                                 <circle cx="12" cy="12" r="10"></circle>
                                 <line x1="12" y1="8" x2="12" y2="12"></line>
                                 <line x1="12" y1="16" x2="12.01" y2="16"></line>
                             </svg>
-                            <span>${i18n.__("errorDetails") || "Error Details"}</span>
+                            <span>${escapeHtml(summary.title)}</span>
                         </div>
-                        <button class="cmd-modal-close" id="errModalCloseBtn" aria-label="Close" title="${i18n.__("close") || "Close"}">
+                        <button class="cmd-modal-close" id="errModalCloseBtn" aria-label="${i18n.__("close")}" title="${i18n.__("close") || "Close"}">
                             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
                                 <line x1="18" y1="6" x2="6" y2="18"></line>
                                 <line x1="6" y1="6" x2="18" y2="18"></line>
@@ -4210,8 +4327,9 @@ class YtDownloaderApp {
                         </button>
                     </div>
                     <div class="cmd-modal-body">
-                        <div style="font-size: 13px; font-weight: 500; opacity: 0.85; margin-bottom: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${safeTitle}</div>
-                        <pre class="cmd-code-box err-code-box" id="errCodeText"><code>${safeErr}</code></pre>
+						<div class="error-item-title">${safeTitle}</div>
+						${summary.hint ? `<div>${escapeHtml(summary.hint)}</div>` : ""}
+						<pre class="cmd-code-box err-code-box" id="errCodeText" tabindex="0"><code>${safeErr}</code></pre>
                     </div>
                     <div class="cmd-modal-footer">
                         <button class="cmd-modal-btn cmd-modal-btn-close" id="errModalCancelBtn" type="button">${i18n.__("close") || "Close"}</button>
@@ -4220,14 +4338,15 @@ class YtDownloaderApp {
                                 <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
                                 <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
                             </svg>
-                            <span id="errModalCopyText">${i18n.__("clickToCopy") || "Copy Error"}</span>
+							<span id="errModalCopyText" aria-live="polite"></span>
                         </button>
                     </div>
                 </div>
-            </div>`;
+			</dialog>`;
 
 		document.body.insertAdjacentHTML("beforeend", modalHTML);
 		const backdrop = document.getElementById("errModalBackdrop");
+		backdrop.showModal();
 
 		// Trigger entrance animation
 		requestAnimationFrame(() => {
@@ -4235,17 +4354,16 @@ class YtDownloaderApp {
 		});
 
 		const closeModal = () => {
-			backdrop?.classList.remove("active");
-			document.removeEventListener("keydown", onKeyDown);
-			setTimeout(() => backdrop?.remove(), 200);
+			backdrop.classList.remove("active");
+			setTimeout(() => {
+				backdrop.close();
+				backdrop.remove();
+			}, matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 200);
 		};
-
-		const onKeyDown = (e) => {
-			if (e.key === "Escape") {
-				closeModal();
-			}
-		};
-		document.addEventListener("keydown", onKeyDown);
+		backdrop.addEventListener("cancel", (event) => {
+			event.preventDefault();
+			closeModal();
+		});
 
 		document.getElementById("errModalCloseBtn")?.addEventListener("click", closeModal);
 		document.getElementById("errModalCancelBtn")?.addEventListener("click", closeModal);
@@ -4253,21 +4371,10 @@ class YtDownloaderApp {
 			if (e.target === backdrop) closeModal();
 		});
 
-		document.getElementById("errModalCopyBtn")?.addEventListener("click", () => {
-			const clipApi = window.electronAPI?.clipboard || clipboard;
-			const textToCopy = errorMessage || "";
-			if (clipApi) {
-				clipApi.writeText(textToCopy);
-			} else if (navigator?.clipboard?.writeText) {
-				navigator.clipboard.writeText(textToCopy);
-			}
-			const copyTextEl = document.getElementById("errModalCopyText");
-			if (copyTextEl) copyTextEl.textContent = i18n.__("copiedText") || "Copied!";
-			this._showPopup(i18n.__("copiedText") || "Copied text");
-			setTimeout(() => {
-				if (copyTextEl) copyTextEl.textContent = i18n.__("clickToCopy") || "Copy Error";
-			}, 2000);
-		});
+		if (summary.settings) {
+			backdrop.querySelector(".cmd-modal-footer").prepend(settingsButton(summary.settings, closeModal));
+		}
+		bindCopy(document.getElementById("errModalCopyBtn"), summary.detail);
 	}
 
 	/**
@@ -4283,7 +4390,8 @@ class YtDownloaderApp {
 		const thumbnailUrl = job.thumbnail;
 		const hasThumbnail =
 			typeof thumbnailUrl === "string" && this._isSafeWebUrl(thumbnailUrl);
-		const fallbackThumbnail = "../assets/images/thumb.png";
+		const thumbnailType = job.type === "video" || job.type === "subtitles" ? job.type : "audio";
+		const fallbackThumbnail = "../assets/images/download-placeholder.svg#" + thumbnailType;
 		const initialStatus = isQueued
 			? this._queueStatus()
 			: (i18n.__("preparing") || "Preparing...");
@@ -4299,13 +4407,7 @@ class YtDownloaderApp {
 								) || "Thumbnail"}" aria-label="Open Thumbnail"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg></button>`
 							: ""
 					}
-                    <span class="itemType">${i18n.__(
-						job.type === "video"
-							? "video"
-							: job.type === "subtitles"
-								? "subtitles"
-								: "audio",
-					)}${job?.chapterTitle ? ` • ${escapeHtml(job.chapterTitle)}` : (job?.options?.rangeCmd ? ` • ${escapeHtml(job.options.rangeCmd.replace("*", ""))}` : "")}</span>
+                    <span class="itemType">${i18n.__(thumbnailType)}${job?.chapterTitle ? ` • ${escapeHtml(job.chapterTitle)}` : (job?.options?.rangeCmd ? ` • ${escapeHtml(job.options.rangeCmd.replace("*", ""))}` : "")}</span>
                 </div>
                 <div class="itemTopActions">
                     ${
@@ -4368,7 +4470,10 @@ class YtDownloaderApp {
 			const markThumbnailLoaded = () => thumbnail.parentElement.classList.add("loaded");
 			thumbnail.addEventListener("load", markThumbnailLoaded, { once: true });
 			thumbnail.addEventListener("error", () => {
-				if (hasThumbnail) thumbnail.src = fallbackThumbnail;
+				if (hasThumbnail) {
+					newItemEl.querySelector(".openThumbBtn")?.remove();
+					thumbnail.src = fallbackThumbnail;
+				}
 				markThumbnailLoaded();
 			}, { once: true });
 			thumbnail.src = hasThumbnail ? thumbnailUrl : fallbackThumbnail;
@@ -4383,6 +4488,9 @@ class YtDownloaderApp {
 			this._togglePauseResume(randomId),
 		);
 
+		if (job.media) {
+			for (const suffix of ["_pause", "_cmdMetaBtn", "_cmdBtn"]) $(randomId + suffix)?.remove();
+		}
 		const handleShowCommand = () => {
 			this._ensureJobCommand(job);
 			this._showCommandModal(job.command || ("yt-dlp " + (job.url ? `"${job.url}"` : "")));
@@ -4610,13 +4718,7 @@ class YtDownloaderApp {
 			closeBtn.title = i18n.__("close") || "Dismiss";
 		}
 
-		// Send desktop notification
-		new Notification("ytDownloader", {
-			body: fullFilename,
-			icon: thumbnail,
-		}).onclick = () => {
-			ipcRenderer.send("show-file", fullPath);
-		};
+		notifyDownload(fullFilename, thumbnail, () => ipcRenderer.send("show-file", fullPath));
 
 		// Add to download history
 		promises
@@ -4631,6 +4733,7 @@ class YtDownloaderApp {
 						filePath: fullPath,
 						fileSize: fileSize,
 						format: ext,
+						mediaType: job?.type,
 						thumbnail: thumbnail,
 						duration: itemDuration,
 					})
@@ -4644,32 +4747,17 @@ class YtDownloaderApp {
 	/**
 	 * Shows an error message in the main UI.
 	 */
-	_showError(errorMessage, url) {
-		$(CONSTANTS.DOM_IDS.INCORRECT_MSG).textContent =
-			i18n.__("errorNetworkOrUrl");
-		$(CONSTANTS.DOM_IDS.ERROR_BTN).style.display = "inline-block";
-		const errorDetails = $(CONSTANTS.DOM_IDS.ERROR_DETAILS);
-		errorDetails.textContent = "";
-		const strong = document.createElement("strong");
-		strong.textContent = `URL: ${url}`;
-		errorDetails.appendChild(strong);
-		errorDetails.appendChild(document.createElement("br"));
-		errorDetails.appendChild(document.createElement("br"));
-		errorDetails.appendChild(document.createTextNode(errorMessage));
-		errorDetails.title = i18n.__("clickToCopy");
+	_showError(error, url, fallback = "errorLoad") {
+		showError($("homeError"), error, {url, fallback});
+		this._updateEmptyStateUI();
 	}
 
 	/**
 	 * Clears error messages and hides error details in the main UI.
 	 */
 	_clearError() {
-		$(CONSTANTS.DOM_IDS.INCORRECT_MSG).textContent = "";
-		$(CONSTANTS.DOM_IDS.ERROR_BTN).style.display = "none";
-		const errorDetails = $(CONSTANTS.DOM_IDS.ERROR_DETAILS);
-		if (errorDetails) {
-			errorDetails.style.display = "none";
-			errorDetails.textContent = "";
-		}
+		clearError($("homeError"));
+		this._updateEmptyStateUI();
 	}
 
 	/**
@@ -4691,6 +4779,7 @@ class YtDownloaderApp {
 				panel.classList.remove("fade-in");
 				panel.classList.add("fade-out");
 				setTimeout(() => {
+					if (!panel.classList.contains("fade-out")) return;
 					panel.style.display = "none";
 					panel.classList.remove("fade-out", "scaleUp", "scale");
 					this._updateEmptyStateUI();
@@ -4723,6 +4812,10 @@ class YtDownloaderApp {
 	 * @param {string} id The ID of the download item.
 	 */
 	_cancelDownload(id) {
+		const queued = this.state.downloadQueue.find(job => job.queueId === id);
+		const job = queued ?? this.state.activeJobs.get(id) ?? this.state.pausedJobs.get(id);
+		const selection = job?.media ?? job?.browserAttempt;
+		if (selection) ipcRenderer.invoke("browser", "mediaRelease", selection);
 		// If it's an active download
 		if (this.state.downloadControllers.has(id)) {
 			const controller = this.state.downloadControllers.get(id);
@@ -4749,6 +4842,11 @@ class YtDownloaderApp {
 	_fadeAndRemoveItem(id) {
 		const item = $(id);
 		if (item) {
+			// Failed jobs have left activeJobs. Their retry controls own the remaining attempts.
+			for (const action of item.querySelectorAll("[data-media-attempt]")) {
+				action.remove();
+				ipcRenderer.invoke("browser", "mediaRelease", { id: action.dataset.mediaAttempt });
+			}
 			item.classList.remove("item-fade-in", "scale");
 			item.classList.add("item-fade-out");
 			setTimeout(() => {
@@ -4865,6 +4963,10 @@ class YtDownloaderApp {
 
 		minTimeDisplay.value = this._formatTime(minValue);
 		maxTimeDisplay.value = this._formatTime(maxValue);
+		$("selectedRangeDuration").value = sliderRange ? this._formatTime(maxValue - minValue) : "";
+		$("resetHomeRange").hidden = minValue === minSliderVal && maxValue === maxSliderVal;
+		minSlider.setAttribute("aria-valuetext", minTimeDisplay.value);
+		maxSlider.setAttribute("aria-valuetext", maxTimeDisplay.value);
 
 		const minPercent =
 			sliderRange > 0 ? ((minValue - minSliderVal) / sliderRange) * 100 : 0;
@@ -4994,8 +5096,11 @@ class YtDownloaderApp {
 	_updateHomePathDisplay() {
 		const displayEl = document.getElementById("homePathDisplay");
 		if (displayEl) {
-			displayEl.textContent =
-				this.state.downloadDir || "Select location...";
+			const path = this.state.downloadDir || i18n.__("selectDownloadLocation");
+			displayEl.textContent = path.split(/[\\/]/).filter(Boolean).pop() || path;
+			displayEl.title = path;
+			const destination = $("downloadDestination").querySelector("span");
+			destination.title = destination.textContent = path;
 		}
 	}
 
@@ -5007,12 +5112,18 @@ class YtDownloaderApp {
 		const hiddenPanel = $(CONSTANTS.DOM_IDS.HIDDEN_PANEL);
 		const hiddenPanelVisible =
 			hiddenPanel && hiddenPanel.style.display !== "none";
+		const toolbar = document.querySelector("#view-home .home-top-bar");
+		const paste = $("pasteUrl");
+		const target = hiddenPanelVisible ? toolbar : $("singleModeSection");
+		if (paste.parentElement !== target) target.append(paste);
+		toolbar.classList.toggle("has-preview", hiddenPanelVisible);
 		const downloadList = $(CONSTANTS.DOM_IDS.DOWNLOAD_LIST);
 		const hasDownloadsInList =
 			downloadList && downloadList.children.length > 0;
 
 		if (emptyCard) {
 			if (
+				$("homeError").hasChildNodes() ||
 				hiddenPanelVisible ||
 				hasDownloadsInList ||
 				this.state.isBatchRunning
@@ -5040,6 +5151,8 @@ class YtDownloaderApp {
 		const isSingle = mode === "single";
 		singleBtn?.classList.toggle("active", isSingle);
 		multipleBtn?.classList.toggle("active", !isSingle);
+		singleBtn.setAttribute("aria-pressed", String(isSingle));
+		multipleBtn.setAttribute("aria-pressed", String(!isSingle));
 		if (singleSec) singleSec.hidden = !isSingle;
 		if (multipleSec) multipleSec.hidden = isSingle;
 		if (pathPicker) pathPicker.style.display = "inline-flex";
@@ -5058,7 +5171,7 @@ class YtDownloaderApp {
 		const autoBtn = document.getElementById("autoDownloadToggleBtn");
 		const presetBar = document.getElementById("quickPresetBar");
 		if (autoBtn) {
-			autoBtn.classList.toggle("active", Boolean(this.state.isAutoMode));
+			autoBtn.setAttribute("aria-checked", String(Boolean(this.state.isAutoMode)));
 		}
 		if (presetBar) {
 			presetBar.hidden = this.state.mode !== "multiple" && !this.state.isAutoMode;
@@ -5191,10 +5304,8 @@ class YtDownloaderApp {
 		const urls = this._extractUrlsFromString(text);
 
 		if (urls.length === 0) {
-			this._showPopup(
-				i18n.__("invalidUrl") || "No valid URLs found",
-				true,
-			);
+			this._showError("", "", "errorInvalidLink");
+			textarea?.focus();
 			return;
 		}
 
@@ -5210,9 +5321,8 @@ class YtDownloaderApp {
 		if (stopBtn) stopBtn.style.display = "inline-flex";
 		if (textarea) textarea.disabled = true;
 
-		await this._loadSettings("https://youtube.com", false);
-
 		try {
+			await this._loadSettings("https://youtube.com", false);
 			for (const url of urls) {
 				if (signal.aborted) {
 					console.log("Batch process cancelled by user.");
@@ -5289,7 +5399,7 @@ class YtDownloaderApp {
 				await new Promise((resolve) => setTimeout(resolve, 300));
 			}
 		} catch (err) {
-			console.error("Batch download error:", err);
+			if (!signal.aborted) this._showError(err, "", "errorDownload");
 		} finally {
 			if (!signal.aborted) {
 				this.state.isBatchRunning = false;
@@ -5379,13 +5489,13 @@ class YtDownloaderApp {
 		return false;
 	}
 
-	_redirectToPlaylist(url) {
+	_redirectToPlaylist(url, source) {
 		this._clearError();
 		if (window.switchView) {
 			window.switchView("view-playlist");
 		}
 		if (window.playlistDownloader?.loadPlaylistUrl) {
-			window.playlistDownloader.loadPlaylistUrl(url);
+			window.playlistDownloader.loadPlaylistUrl(url, source);
 		}
 		const msg =
 			window.playlistDownloader?.state?.currentMode === "selective"

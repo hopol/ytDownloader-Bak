@@ -2,7 +2,6 @@ import { getId } from "./utils.js";
 
 const videoToggle = getId("videoToggle");
 const audioToggle = getId("audioToggle");
-const incorrectMsg = getId("incorrectMsg");
 const loadingMsg = getId("loadingWrapper");
 
 
@@ -19,8 +18,8 @@ audioToggle.addEventListener("click", (event) => {
 /////////////
 export function selectVideo(){
 	localStorage.setItem("defaultWindow", "video")
-	videoToggle.style.backgroundColor = "var(--box-toggleOn)";
-	audioToggle.style.backgroundColor = "var(--box-toggle)";
+	videoToggle.querySelector("button").setAttribute("aria-pressed", "true");
+	audioToggle.querySelector("button").setAttribute("aria-pressed", "false");
 	getId("audioList").style.display = "none";
 	getId("audioExtract").style.display = "none";
 	getId("videoList").style.display = "block";
@@ -29,10 +28,10 @@ export function selectVideo(){
 }
 window.selectVideo = selectVideo;
 
-export function selectAudio(){
-	localStorage.setItem("defaultWindow", "audio")
-	audioToggle.style.backgroundColor = "var(--box-toggleOn)";
-	videoToggle.style.backgroundColor = "var(--box-toggle)";
+export function selectAudio(remember = true){
+	if (remember) localStorage.setItem("defaultWindow", "audio")
+	audioToggle.querySelector("button").setAttribute("aria-pressed", "true");
+	videoToggle.querySelector("button").setAttribute("aria-pressed", "false");
 	getId("videoList").style.display = "none";
 	getId("audioList").style.display = "block";
 	getId("audioExtract").style.display = "block";
