@@ -1040,8 +1040,9 @@ const playlistDownloader = {
 				...(concurrentFragments > 1
 					? ["--concurrent-fragments", String(concurrentFragments)]
 					: []),
-				"--ffmpeg-location",
-				this.state.ffmpegPath,
+				...(this.state.ffmpegPath
+					? ["--ffmpeg-location", this.state.ffmpegPath]
+					: []),
 				...(this.state.jsRuntimePath
 					? ["--no-js-runtimes", "--js-runtime", this.state.jsRuntimePath]
 					: []),
@@ -1235,8 +1236,9 @@ const playlistDownloader = {
 				? ["--concurrent-fragments", String(concurrentFragments)]
 				: []),
 
-			"--ffmpeg-location",
-			this.state.ffmpegPath,
+			...(this.state.ffmpegPath
+				? ["--ffmpeg-location", this.state.ffmpegPath]
+				: []),
 
 			...(this.state.jsRuntimePath
 				? ["--no-js-runtimes", "--js-runtime", this.state.jsRuntimePath]
@@ -1603,6 +1605,7 @@ const playlistDownloader = {
 
 	handleCancellation(count) {
 		this.state.isDownloading = false;
+		this.state.currentDownloadProcess = null;
 		if (this.ui.stopDownloadBtn) this.ui.stopDownloadBtn.style.display = "none";
 		if (this.ui.pasteLinkBtn) this.ui.pasteLinkBtn.style.display = "inline-block";
 		const targetCount = count !== undefined ? count : (this.state.currentLocalCount || 0);
@@ -1843,6 +1846,7 @@ const playlistDownloader = {
 	},
 
 	finishDownload(count) {
+		this.state.currentDownloadProcess = null;
 		if (this.state.isCancelled) {
 			this.handleCancellation(count);
 			return;
@@ -1868,6 +1872,7 @@ const playlistDownloader = {
 	},
 
 	showError(error, fallback = "errorDownload") {
+		this.state.currentDownloadProcess = null;
 		if (
 			this.state.isCancelled ||
 			error?.name === "AbortError" ||

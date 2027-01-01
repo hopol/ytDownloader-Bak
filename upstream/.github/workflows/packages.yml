@@ -19,9 +19,6 @@ jobs:
                     - target: macos-arm64
                       os: macos-latest
                       zip: YTDownloader_Mac_arm64.zip
-                    - target: macos-intel
-                      os: macos-26-intel
-                      zip: YTDownloader_Mac_x64.zip
                     - target: linux-x64
                       os: ubuntu-latest
                       zip: YTDownloader_Linux.zip
@@ -76,15 +73,6 @@ jobs:
                   patchelf --set-rpath '$ORIGIN/../lib' ffmpeg/bin/ffprobe
                   rm "${FFMPEG_FILE}.tar.xz"
 
-            - name: Prepare Intel macOS binaries
-              if: matrix.target == 'macos-intel'
-              run: |
-                  mkdir -p ffmpeg/bin
-                  curl -fsSL --retry 3 https://github.com/aandrew-me/ffmpeg-builds/releases/download/v8/ffmpeg_macos_amd64 -o ffmpeg/bin/ffmpeg
-                  curl -fsSL --retry 3 https://github.com/aandrew-me/ffmpeg-builds/releases/download/v8/ffprobe_macos_amd64 -o ffmpeg/bin/ffprobe
-                  chmod +x ffmpeg/bin/ffmpeg
-                  chmod +x ffmpeg/bin/ffprobe
-
             - name: Prepare Apple Silicon binaries
               if: matrix.target == 'macos-arm64'
               run: |
@@ -113,7 +101,7 @@ jobs:
               run: |
                   case "$RUNNER_OS" in
                       Windows) npm run dist -- --win zip --publish=never ;;
-                      macOS) npm run dist -- --mac zip --publish=never ;;
+                      macOS) npm run dist -- --mac zip --arm64 --publish=never ;;
                       Linux) npm run dist -- --linux zip --publish=never -c.linux.artifactName=${{ matrix.zip }} ;;
                   esac
 
@@ -124,7 +112,7 @@ jobs:
               shell: bash
               run: |
                   case "${{ matrix.target }}" in
-                      macos-*) npm run gh-mac ;;
+                      macos-arm64) npm run gh-mac ;;
                       windows-x64) npm run gh-windows ;;
                       linux-x64) node scripts/linux-release.js x64 --publish=never ;;
                       linux-arm64) node scripts/linux-release.js arm64 --publish=never ;;
@@ -170,3 +158,49 @@ jobs:
                   gh release upload "v${VERSION}" "$base".{AppImage,deb,rpm,zip,AppImage.zsync} \
                       "${updates[@]}" release/*.blockmap --clobber
                   snapcraft upload "$base.snap" --release edge
+
+    # Intel packaging is supported, but Homebrew yt-dlp installation is no
+    # longer reliable on the Intel runner. Keep it out of the smoke-test gate.
+    package_macos_intel:
+        if: inputs.release
+        runs-on: macos-26-intel
+        steps:
+            - name: Checkout code
+              uses: actions/checkout@v7
+              with:
+                  persist-credentials: false
+
+            - name: Set up Node.js
+              uses: actions/setup-node@v7
+              with:
+                  node-version: 24
+                  architecture: x64
+                  cache: npm
+
+            - name: Prepare Intel macOS binaries
+              run: |
+                  mkdir -p ffmpeg/bin
+                  curl -fsSL --retry 3 https://github.com/aandrew-me/ffmpeg-builds/releases/download/v8/ffmpeg_macos_amd64 -o ffmpeg/bin/ffmpeg
+                  curl -fsSL --retry 3 https://github.com/aandrew-me/ffmpeg-builds/releases/download/v8/ffprobe_macos_amd64 -o ffmpeg/bin/ffprobe
+                  chmod +x ffmpeg/bin/ffmpeg ffmpeg/bin/ffprobe
+                  lipo ffmpeg/bin/ffmpeg -verify_arch x86_64
+                  lipo ffmpeg/bin/ffprobe -verify_arch x86_64
+
+            - name: Install dependencies
+              run: npm ci
+
+            - name: Build Intel macOS release artifacts
+              run: npm run dist -- --mac --x64 --publish=never
+
+            # macOS updates open the architecture-specific DMG in the browser.
+            # Do not let the Intel builder overwrite the tested arm64 latest-mac.yml.
+            - name: Upload Intel macOS artifacts to draft
+              shell: bash
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: |
+                  VERSION=$(node -p "require('./package.json').version")
+                  base="release/YTDownloader_Mac_x64"
+                  shopt -s nullglob
+                  blockmaps=("$base".*.blockmap)
+                  gh release upload "v${VERSION}" "$base.dmg" "$base.zip" "${blockmaps[@]}" --clobber

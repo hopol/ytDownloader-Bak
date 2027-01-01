@@ -550,8 +550,8 @@ function initPreferences() {
 
 		let user = "";
 		let pass = "";
-		if (str.includes("@")) {
-			const atIdx = str.indexOf("@");
+		const atIdx = str.lastIndexOf("@");
+		if (atIdx !== -1) {
 			const auth = str.slice(0, atIdx);
 			str = str.slice(atIdx + 1);
 			if (auth.includes(":")) {
@@ -563,14 +563,25 @@ function initPreferences() {
 			}
 		}
 
+		const slashIdx = str.indexOf("/");
+		if (slashIdx !== -1) {
+			str = str.slice(0, slashIdx);
+		}
+
 		let host = str;
 		let port = "";
-		if (str.includes(":")) {
+		if (str.startsWith("[")) {
+			const closeBracket = str.indexOf("]");
+			if (closeBracket !== -1) {
+				host = str.slice(0, closeBracket + 1);
+				if (str[closeBracket + 1] === ":") {
+					port = str.slice(closeBracket + 2);
+				}
+			}
+		} else if (str.includes(":")) {
 			const lastColon = str.lastIndexOf(":");
 			host = str.slice(0, lastColon);
-			port = str.slice(lastColon + 1).replace(/\/.*$/, "");
-		} else {
-			host = str.replace(/\/.*$/, "");
+			port = str.slice(lastColon + 1);
 		}
 
 		return { protocol, host, port, user, pass };
@@ -919,10 +930,11 @@ function initPreferences() {
 		if (localStorage.getItem("maxActiveDownloads")) {
 			maxDownloadsInput.value = localStorage.getItem("maxActiveDownloads");
 		}
-		const updateMax = () => {
+		const updateMax = (event) => {
 			const num = Number(maxDownloadsInput.value);
 			const resolved = Number.isFinite(num) && num >= 1 ? String(num) : "1";
 			localStorage.setItem("maxActiveDownloads", resolved);
+			if (event.type === "change") maxDownloadsInput.value = resolved;
 		};
 		maxDownloadsInput.addEventListener("input", updateMax);
 		maxDownloadsInput.addEventListener("change", updateMax);
@@ -934,13 +946,14 @@ function initPreferences() {
 		if (localStorage.getItem("concurrentFragments")) {
 			concurrentFragmentsInput.value = localStorage.getItem("concurrentFragments");
 		}
-		const updateFragments = () => {
+		const updateFragments = (event) => {
 			const num = Number(concurrentFragmentsInput.value);
 			const resolved =
 				Number.isFinite(num) && num >= 1
 					? String(Math.min(16, Math.floor(num)))
 					: "1";
 			localStorage.setItem("concurrentFragments", resolved);
+			if (event.type === "change") concurrentFragmentsInput.value = resolved;
 		};
 		concurrentFragmentsInput.addEventListener("input", updateFragments);
 		concurrentFragmentsInput.addEventListener("change", updateFragments);

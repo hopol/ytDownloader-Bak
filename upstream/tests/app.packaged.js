@@ -44,8 +44,20 @@ function extractPackage(root) {
 	const archive = join(dir, name);
 	expect(fs.existsSync(archive), "Missing packaged application: " + archive).toBe(true);
 	if (mac) run("ditto", "-x", "-k", archive, root);
-	else if (win) run("tar.exe", "-xf", archive, "-C", root);
-	else run("unzip", "-q", archive, "-d", root);
+	else if (win) {
+		// Git for Windows can put GNU tar ahead of Windows' ZIP-capable tar,
+		// which treats an absolute path such as D:\... as a remote archive.
+		// Use the Windows ZIP extractor with literal paths instead.
+		const powershell = join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+		console.log("Extracting packaged ZIP with " + powershell);
+		execFileSync(powershell, [
+			"-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+			"$ProgressPreference = 'SilentlyContinue'; Expand-Archive -LiteralPath $env:YTD_PACKAGE_ARCHIVE -DestinationPath $env:YTD_PACKAGE_ROOT -ErrorAction Stop",
+		], {
+			encoding: "utf8", timeout: 180_000, windowsHide: true,
+			env: { ...process.env, YTD_PACKAGE_ARCHIVE: archive, YTD_PACKAGE_ROOT: root },
+		});
+	} else run("unzip", "-q", archive, "-d", root);
 	return join(root, mac ? "YTDownloader.app/Contents/MacOS/YTDownloader" : win ? "YTDownloader.exe" : "ytdownloader");
 }
 
@@ -120,7 +132,11 @@ test("native release ZIP downloads and compresses controlled media", async () =>
 				.toEqual([true, version, profile, process.arch]);
 			const page = await app.firstWindow();
 			page.on("pageerror", error => console.error(error));
-			page.on("console", msg => { if (msg.type() === "error") console.error(msg.text()); });
+			page.on("console", msg => {
+				if (msg.type() === "error" || (msg.type() === "warning" && msg.text().startsWith("yt-dlp version probe failed"))) {
+					console.error(msg.text());
+				}
+			});
 			await expect(page.locator("#pasteUrl")).toBeVisible();
 			await expect.poll(() => page.evaluate(() => [window.app?.state.ytDlpPath, window.app?.state.ffmpegPath]))
 				.toEqual([expectedPath, bin]);
@@ -187,6 +203,7 @@ test("native release ZIP downloads and compresses controlled media", async () =>
 		const original = fs.readFileSync(input);
 		await test.step("compress with packaged FFmpeg and inspect both streams", async () => {
 			await page.click("#compressorWin");
+			await expect(page.locator("#choose-videos")).toHaveText("Choose files");
 			await page.setInputFiles("#fileInput", input);
 			await page.click('button[data-quality="small"]');
 			await page.click("#compress-btn");
